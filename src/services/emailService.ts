@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import { Resend } from 'resend';
 
 interface EmailOptions {
     to: string;
@@ -9,6 +10,7 @@ interface EmailOptions {
 
 class EmailService {
     private transporter: nodemailer.Transporter;
+    private resend: Resend | null;
 
     constructor() {
         // Create transporter using environment variables
@@ -21,6 +23,7 @@ class EmailService {
                 pass: process.env.SMTP_PASSWORD,
             },
         });
+        this.resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
         // Verify connection configuration
         this.transporter.verify((error, success) => {
@@ -34,6 +37,18 @@ class EmailService {
 
     async sendEmail(options: EmailOptions): Promise<void> {
         try {
+            if (this.resend) {
+                const result = await this.resend.emails.send({
+                    from: process.env.EMAIL_FROM || 'onboarding@resend.dev',
+                    to: options.to,
+                    subject: options.subject,
+                    html: options.html,
+                    text: options.text,
+                });
+                if (result.error) throw new Error(result.error.message);
+                console.log(`Email accepted by Resend for ${options.to} (id: ${result.data?.id ?? 'unknown'})`);
+                return;
+            }
             await this.transporter.sendMail({
                 from: process.env.EMAIL_FROM || 'noreply@najax.com',
                 to: options.to,
@@ -44,13 +59,13 @@ class EmailService {
             console.log(`Email sent to ${options.to}`);
         } catch (error) {
             console.error('Error sending email:', error);
-            throw new Error('Failed to send email');
+            throw new Error(error instanceof Error ? error.message : 'Failed to send email');
         }
     }
 
     // Password Reset Email
     async sendPasswordResetEmail(email: string, resetToken: string): Promise<void> {
-        const frontendUrl = process.env.FRONTEND_URL || 'https://najax-pos-frontend-production.up.railway.app';
+        const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
         const resetUrl = `${frontendUrl}/reset-password?token=${resetToken}`;
 
         const html = `
@@ -99,7 +114,10 @@ class EmailService {
 
     // Email Verification Email
     async sendVerificationEmail(email: string, verificationToken: string): Promise<void> {
-        const verifyUrl = `${process.env.BETTER_AUTH_URL}/api/auth/verify-email?token=${verificationToken}`;
+        const frontendUrl = process.env.FRONTEND_URL && process.env.FRONTEND_URL !== "*"
+            ? process.env.FRONTEND_URL
+            : "http://localhost:3000";
+        const verifyUrl = `${frontendUrl}/verify-email?token=${encodeURIComponent(verificationToken)}&email=${encodeURIComponent(email)}`;
 
         const html = `
             <!DOCTYPE html>
@@ -142,6 +160,22 @@ class EmailService {
             subject: 'Verify Your Email - Najax POS',
             html,
             text: `Verify your email by visiting: ${verifyUrl}\n\nThis link will expire in 24 hours.`,
+        });
+    }
+
+    async sendVerificationCode(email: string, code: string): Promise<void> {
+        await this.sendEmail({
+            to: email,
+            subject: 'Your Najax POS verification code',
+            html: `
+                <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px">
+                    <h1 style="color:#10B981">Verify your Najax POS email</h1>
+                    <p>Enter this code in the verification screen to activate your account:</p>
+                    <p style="font-size:32px;letter-spacing:8px;font-weight:700;color:#10B981">${code}</p>
+                    <p>This code expires in 15 minutes. If you did not create this account, ignore this email.</p>
+                </div>
+            `,
+            text: `Your Najax POS verification code is ${code}. It expires in 15 minutes.`,
         });
     }
 

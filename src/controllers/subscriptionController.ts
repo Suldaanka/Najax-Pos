@@ -1,7 +1,16 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { SifaloPay } from '../utils/sifaloPay';
-import { PaymentStatus, PaymentMethod } from '@prisma/client';
+import { PaymentStatus, SubscriptionPlan } from '@prisma/client';
+import { PLAN_LIMITS, SubscriptionService } from '../services/subscriptionService';
+
+const SIFALO_GATEWAYS = ['waafi', 'edahab', 'evc', 'pbwallet'] as const;
+type SifaloGateway = (typeof SIFALO_GATEWAYS)[number];
+
+const isSifaloGateway = (value: string): value is SifaloGateway =>
+  (SIFALO_GATEWAYS as readonly string[]).includes(value);
+
+const paymentCode = (value: string | number | undefined) => String(value ?? '');
 
 export class SubscriptionController {
   /**
@@ -9,36 +18,63 @@ export class SubscriptionController {
    */
   static async initiatePayment(req: any, res: Response) {
     try {
-      const { plan, amount, phone, gateway } = req.body;
+      const { plan, interval, phone, gateway } = req.body;
       const businessId = req.user.activeBusinessId;
 
       if (!businessId) {
         return res.status(400).json({ error: 'No active business selected' });
       }
 
-      if (!plan || !amount || !phone || !gateway) {
-        return res.status(400).json({ error: 'plan, amount, phone, and gateway are required' });
+      if (!plan || !interval || !phone || !gateway) {
+        return res.status(400).json({ error: 'plan, interval, phone, and gateway are required' });
       }
+
+      const normalizedPlan = String(plan).trim().toUpperCase();
+      if (!Object.values(SubscriptionPlan).includes(normalizedPlan as SubscriptionPlan) || normalizedPlan === SubscriptionPlan.FREE) {
+        return res.status(400).json({ error: 'Select a valid paid subscription plan' });
+      }
+
+      const normalizedInterval = String(interval).toLowerCase();
+      if (normalizedInterval !== 'monthly' && normalizedInterval !== 'yearly') {
+        return res.status(400).json({ error: 'interval must be monthly or yearly' });
+      }
+
+      const normalizedGateway = String(gateway).trim().toLowerCase();
+      if (!isSifaloGateway(normalizedGateway)) {
+        return res.status(400).json({ error: 'Unsupported payment gateway' });
+      }
+
+      const account = String(phone).replace(/[^0-9]/g, '');
+      if (account.length < 7 || account.length > 15) {
+        return res.status(400).json({ error: 'Enter a valid mobile wallet phone number' });
+      }
+
+      // The server owns pricing so callers cannot activate a paid plan for a
+      // manipulated amount. The UI receives the same values from /usage.
+      const planLimits = PLAN_LIMITS[normalizedPlan];
+      const amount = normalizedInterval === 'yearly' ? planLimits.priceYearly : planLimits.priceMonthly;
+      const subscriptionEnd = new Date();
+      subscriptionEnd.setDate(subscriptionEnd.getDate() + (normalizedInterval === 'yearly' ? 365 : 30));
 
       // 1. Create a PENDING subscription record
       const subscription = await prisma.subscription.create({
         data: {
           businessId,
-          plan,
+          plan: normalizedPlan as SubscriptionPlan,
           amount,
           status: 'INACTIVE',
           paymentStatus: PaymentStatus.PENDING,
-          paymentGateway: gateway.toUpperCase(),
+          paymentGateway: normalizedGateway.toUpperCase(),
           startDate: new Date(),
-          endDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // Default 30 days
+          endDate: subscriptionEnd,
         }
       });
 
       // 2. Trigger SifaloPay
       try {
         const sifaloResponse = await SifaloPay.initiatePayment({
-          account: phone,
-          gateway: gateway,
+          account,
+          gateway: normalizedGateway,
           amount: amount.toString(),
           currency: 'USD',
           order_id: subscription.id
@@ -50,13 +86,14 @@ export class SubscriptionController {
           data: { sifaloTransactionId: sifaloResponse.sid }
         });
 
-        if (sifaloResponse.code === '601') {
+        const code = paymentCode(sifaloResponse.code);
+        if (code === '601') {
           // Immediate success (unlikely for push, but possible)
           await this.finalizeSubscription(subscription.id, businessId);
           return res.json({ status: 'SUCCESS', message: 'Payment successful', subscriptionId: subscription.id });
         }
 
-        if (sifaloResponse.code === '603') {
+        if (code === '603' && sifaloResponse.sid) {
           return res.json({ 
             status: 'PENDING', 
             message: 'Push notification sent. Please approve on your phone.', 
@@ -69,7 +106,7 @@ export class SubscriptionController {
           where: { id: subscription.id },
           data: { paymentStatus: PaymentStatus.FAILED }
         });
-        return res.status(400).json({ status: 'FAILED', message: sifaloResponse.response });
+        return res.status(400).json({ status: 'FAILED', message: sifaloResponse.response || 'Payment could not be initiated' });
 
       } catch (payError: any) {
         console.error('SifaloPay Error:', payError);
@@ -78,7 +115,7 @@ export class SubscriptionController {
           data: { paymentStatus: PaymentStatus.FAILED }
         });
         const errorMessage = payError.response?.data?.message || payError.message;
-        return res.status(500).json({ error: 'Payment gateway error', message: errorMessage });
+        return res.status(502).json({ error: 'Payment gateway error', message: errorMessage });
       }
 
     } catch (error: any) {
@@ -102,19 +139,29 @@ export class SubscriptionController {
         return res.status(404).json({ error: 'Subscription not found' });
       }
 
+      if (subscription.businessId !== (req as any).user?.activeBusinessId) {
+        return res.status(404).json({ error: 'Subscription not found' });
+      }
+
       if (subscription.paymentStatus !== PaymentStatus.PENDING) {
         return res.json({ status: subscription.paymentStatus, subscription });
       }
 
       // Check SifaloPay status
-      const verifyRes = await SifaloPay.verifyPayment(subscription.sifaloTransactionId || subscription.id);
+      if (!subscription.sifaloTransactionId) {
+        return res.status(409).json({ error: 'Payment transaction reference is missing' });
+      }
 
-      if (verifyRes.status === 'success' || verifyRes.code === 601) {
+      const verifyRes = await SifaloPay.verifyPayment(subscription.sifaloTransactionId);
+      const status = String(verifyRes.status || '').toLowerCase();
+      const code = paymentCode(verifyRes.code);
+
+      if (status === 'success' || code === '601') {
         await this.finalizeSubscription(subscription.id, subscription.businessId);
         return res.json({ status: 'SUCCESS', message: 'Payment verified successfully' });
       }
 
-      if (verifyRes.status === 'failure' || verifyRes.code === 600 || verifyRes.code === 604) {
+      if (status === 'failure' || code === '600' || code === '604') {
         await prisma.subscription.update({
           where: { id: subscription.id },
           data: { paymentStatus: PaymentStatus.FAILED }
@@ -156,7 +203,7 @@ export class SubscriptionController {
    */
   static async getStatus(req: any, res: Response) {
     try {
-      const businessId = req.user.activeBusinessId;
+      const businessId = req.user?.activeBusinessId;
       if (!businessId) return res.status(400).json({ error: 'No active business' });
 
       const business = await prisma.business.findUnique({
@@ -172,6 +219,66 @@ export class SubscriptionController {
       res.json(business);
     } catch (error) {
       res.status(500).json({ error: 'Internal server error' });
+    }
+  }
+
+  /**
+   * Get real-time usage metrics and plan limits.
+   */
+  static async getUsage(req: any, res: Response) {
+    try {
+      const businessId = req.user?.activeBusinessId;
+      if (!businessId) return res.status(400).json({ error: 'No active business' });
+
+      const usageData = await SubscriptionService.getUsage(businessId);
+      res.json(usageData);
+    } catch (error: any) {
+      console.error('Get usage error:', error);
+      res.status(500).json({ error: 'Internal server error', details: error.message });
+    }
+  }
+
+  /**
+   * Change plan or switch to Free/Business/Pro directly.
+   */
+  static async changePlan(req: any, res: Response) {
+    try {
+      const businessId = req.user?.activeBusinessId;
+      if (!businessId) return res.status(400).json({ error: 'No active business' });
+
+      const { plan, interval } = req.body;
+      const normalizedPlan = (plan || 'FREE').toUpperCase();
+
+      const days = interval === 'yearly' ? 365 : 30;
+      const endDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+
+      const subscription = await prisma.subscription.create({
+        data: {
+          businessId,
+          plan: normalizedPlan,
+          amount: normalizedPlan === 'FREE' ? 0 : (normalizedPlan === 'BUSINESS' ? (interval === 'yearly' ? 100 : 10) : (interval === 'yearly' ? 200 : 20)),
+          status: 'ACTIVE',
+          paymentStatus: PaymentStatus.SUCCESS,
+          startDate: new Date(),
+          endDate,
+        },
+      });
+
+      await prisma.business.update({
+        where: { id: businessId },
+        data: {
+          subscriptionStatus: 'ACTIVE',
+          subscriptionExpiry: endDate,
+        },
+      });
+
+      res.json({
+        message: `Successfully switched to ${normalizedPlan} plan!`,
+        subscription,
+      });
+    } catch (error: any) {
+      console.error('Change plan error:', error);
+      res.status(500).json({ error: 'Internal server error', details: error.message });
     }
   }
 }

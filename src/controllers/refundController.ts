@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
+import Decimal from 'decimal.js';
 import { AuditAction, Prisma } from '@prisma/client';
 import { AuditService } from '../services/auditService';
 
@@ -25,17 +26,17 @@ export class RefundController {
             }
 
             const result = await prisma.$transaction(async (tx) => {
-                let refundTotal = new Prisma.Decimal(0);
+                let refundTotal = new Decimal(0);
                 const refundItemsData = [];
 
                 for (const item of items) {
                     const saleItem = sale.items.find(si => si.productId === item.productId);
                     if (!saleItem) throw new Error(`Product ${item.productId} not found in original sale`);
-                    if (new Prisma.Decimal(item.quantity).gt(saleItem.quantity)) {
+                    if (new Decimal(item.quantity).gt(saleItem.quantity)) {
                         throw new Error(`Refund quantity exceeds original sale quantity for product ${item.productId}`);
                     }
 
-                    const itemRefundAmount = new Prisma.Decimal(saleItem.price).mul(item.quantity);
+                    const itemRefundAmount = new Decimal(saleItem.price).mul(item.quantity);
                     refundTotal = refundTotal.plus(itemRefundAmount);
 
                     refundItemsData.push({

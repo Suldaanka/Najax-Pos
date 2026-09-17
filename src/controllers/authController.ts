@@ -235,6 +235,57 @@ export class AuthController {
         }
     }
 
+    static async sendVerificationCode(req: Request, res: Response) {
+        try {
+            const email = String(req.body?.email || '').trim().toLowerCase();
+            if (!email) return res.status(400).json({ error: 'Email is required' });
+            const user = await prisma.user.findUnique({ where: { email } });
+            if (!user) return res.status(404).json({ error: 'No account found for this email' });
+            if (user.emailVerified) return res.status(400).json({ error: 'Email is already verified' });
+
+            const code = crypto.randomInt(100000, 1000000).toString();
+            await prisma.verification.deleteMany({
+                where: { identifier: `email-verification-code:${email}` },
+            });
+            await prisma.verification.create({
+                data: {
+                    identifier: `email-verification-code:${email}`,
+                    value: crypto.createHash('sha256').update(code).digest('hex'),
+                    expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+                },
+            });
+            await emailService.sendVerificationCode(email, code);
+            return res.json({ message: 'Verification code sent' });
+        } catch (error: any) {
+            console.error('Send verification code error:', error);
+            return res.status(500).json({ error: error.message || 'Failed to send verification code' });
+        }
+    }
+
+    static async verifyCode(req: Request, res: Response) {
+        try {
+            const email = String(req.body?.email || '').trim().toLowerCase();
+            const code = String(req.body?.code || '').trim();
+            if (!email || !/^\d{6}$/.test(code)) {
+                return res.status(400).json({ error: 'Email and a 6-digit code are required' });
+            }
+            const verification = await prisma.verification.findFirst({
+                where: {
+                    identifier: `email-verification-code:${email}`,
+                    value: crypto.createHash('sha256').update(code).digest('hex'),
+                    expiresAt: { gt: new Date() },
+                },
+            });
+            if (!verification) return res.status(400).json({ error: 'Invalid or expired verification code' });
+            await prisma.user.update({ where: { email }, data: { emailVerified: true } });
+            await prisma.verification.delete({ where: { id: verification.id } });
+            return res.json({ message: 'Email verified successfully' });
+        } catch (error: any) {
+            console.error('Verify code error:', error);
+            return res.status(500).json({ error: error.message || 'Failed to verify code' });
+        }
+    }
+
     // Verify email
     static async verifyEmail(req: Request, res: Response) {
         try {

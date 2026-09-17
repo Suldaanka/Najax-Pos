@@ -46,6 +46,8 @@ router.post("/auth/password-reset/reset", PasswordResetController.resetPassword)
 
 // Email Verification
 router.post("/auth/verify-email/send", checkAuth, AuthController.sendVerificationEmail);
+router.post("/auth/verify-email/send-code", AuthController.sendVerificationCode);
+router.post("/auth/verify-email/code", AuthController.verifyCode);
 router.post("/auth/verify-email", AuthController.verifyEmail);
 router.get("/auth/verify-email", AuthController.verifyEmail); // Support link clicks
 

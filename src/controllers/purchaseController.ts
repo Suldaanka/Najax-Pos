@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
+import Decimal from 'decimal.js';
 import { Prisma } from '@prisma/client';
 
 export class PurchaseController {
@@ -68,7 +69,7 @@ export class PurchaseController {
                         });
 
                         if (product) {
-                            const oldStock = new Prisma.Decimal(product.stockQuantity);
+                            const oldStock = new Decimal(product.stockQuantity);
                             const newStock = oldStock.plus(item.quantity);
 
                             // Update stock and cost price

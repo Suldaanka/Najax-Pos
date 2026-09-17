@@ -21,14 +21,18 @@
     "axios": "^1.13.6",
     "bcrypt": "^6.0.0",
     "better-auth": "^1.5.1",
+    "cloudinary": "^2.11.0",
     "cors": "^2.8.6",
+    "decimal.js": "^10.6.0",
     "dotenv": "^17.2.4",
     "express": "^5.2.1",
     "google-auth-library": "^10.6.1",
     "helmet": "^8.1.0",
+    "imagekit": "^6.0.0",
     "nodemailer": "^8.0.1",
     "pg": "^8.18.0",
     "prisma": "6.4.1",
+    "resend": "^6.26.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {

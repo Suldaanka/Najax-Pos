@@ -17,37 +17,74 @@ export class BusinessController {
 
             // Allow users to create multiple businesses
 
-            // Create business
-            const business = await prisma.business.create({
-                data: {
-                    name,
-                    type: type || 'SHOP',
-                    address,
-                    phone,
-                    subscriptionStatus: 'INACTIVE',
-                }
-            });
+            // Create business + Main Branch atomically (spec §1.1).
+            // The first branch is auto-created as the Main Branch so that
+            // every business always has at least one operational branch —
+            // new branches can be added separately once the catalog exists.
+            // Create business + Main Branch + 1-month Free trial atomically.
+            const oneMonthFromNow = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
-            // Add user as owner in BusinessMember
-            await prisma.businessMember.create({
-                data: {
-                    userId,
-                    businessId: business.id,
-                    role: 'OWNER'
-                }
-            });
+            const result = await prisma.$transaction(async (tx) => {
+                const business = await tx.business.create({
+                    data: {
+                        name,
+                        type: type || 'SHOP',
+                        address,
+                        phone,
+                        subscriptionStatus: 'ACTIVE',
+                        subscriptionExpiry: oneMonthFromNow,
+                    }
+                });
 
-            // Update user's activeBusinessId
-            await prisma.user.update({
-                where: { id: userId },
-                data: {
-                    activeBusinessId: business.id
-                }
+                // Create 1-month Free trial record
+                await tx.subscription.create({
+                    data: {
+                        businessId: business.id,
+                        plan: 'FREE',
+                        amount: 0,
+                        status: 'ACTIVE',
+                        paymentStatus: 'SUCCESS',
+                        startDate: new Date(),
+                        endDate: oneMonthFromNow,
+                    }
+                });
+
+                // Auto-create the Main Branch.
+                const mainBranch = await tx.branch.create({
+                    data: {
+                        businessId: business.id,
+                        name: 'Main Branch',
+                        code: 'MAIN',
+                        address: address ?? null,
+                        phone: phone ?? null,
+                        isMain: true,
+                        status: 'ACTIVE',
+                    }
+                });
+
+                // Owner is added to the Main Branch by default.
+                await tx.businessMember.create({
+                    data: {
+                        userId,
+                        businessId: business.id,
+                        branchId: mainBranch.id,
+                        role: 'OWNER',
+                    }
+                });
+
+                // Set user's active business to the new one.
+                await tx.user.update({
+                    where: { id: userId },
+                    data: { activeBusinessId: business.id }
+                });
+
+                return { business, mainBranch };
             });
 
             return res.status(201).json({
                 message: 'Business created successfully',
-                business
+                business: result.business,
+                mainBranch: result.mainBranch,
             });
         } catch (error: any) {
             console.error('Create business error:', error);

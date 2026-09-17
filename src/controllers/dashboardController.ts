@@ -109,10 +109,20 @@ export class DashboardController {
                 where: { id: { in: topProductIds } }
             });
 
-            const topProducts = topSellingItems.map((item: any) => ({
-                product: topProductsData.find(p => p.id === item.productId),
-                totalSold: item._sum.quantity
-            }));
+            const topProducts = topSellingItems.map((item: any) => {
+                const product = topProductsData.find(p => p.id === item.productId);
+                return {
+                    product: product ? {
+                        ...product,
+                        image: product.image ?? product.imageUrl ?? null,
+                        imageUrl: product.imageUrl ?? product.image ?? null,
+                    } : null,
+                    totalSold: item._sum.quantity,
+                    sold: item._sum.quantity,
+                    quantity: item._sum.quantity,
+                    revenue: 0,
+                };
+            });
 
             const totalRevenue = totalSalesResult._sum.totalAmount || 0;
             const totalExpenses = totalExpensesResult._sum.amount || 0;

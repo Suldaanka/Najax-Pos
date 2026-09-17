@@ -33,6 +33,29 @@ export const checkAuth = async (req: AuthRequest, res: Response, next: NextFunct
             }
         }
 
+        // Check Cookie header if no token found in headers
+        if (!token && req.headers.cookie) {
+            const cookies: Record<string, string> = {};
+            req.headers.cookie.split(';').forEach(c => {
+                const parts = c.trim().split('=');
+                if (parts.length >= 2) {
+                    const key = parts[0];
+                    const val = parts.slice(1).join('=');
+                    cookies[key] = decodeURIComponent(val);
+                }
+            });
+
+            const rawCookieToken = cookies['najax.session_token'] ||
+                                   cookies['better-auth.session_token'] ||
+                                   cookies['__Secure-najax.session_token'] ||
+                                   cookies['__Secure-better-auth.session_token'];
+
+            if (rawCookieToken) {
+                // Better-auth tokens in cookies might be stored as "token" or "token.signature"
+                token = rawCookieToken.split('.')[0];
+            }
+        }
+
         if (!token) {
             console.warn(`[AUTH] No token in request to ${req.path}`);
             return res.status(401).json({ error: "Unauthorized" });

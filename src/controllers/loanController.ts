@@ -2,6 +2,68 @@ import { Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 
+/**
+ * Build a Prisma date-range filter from a `range` shortcut or an
+ * explicit from/to. Server-side only — the React UI never needs to
+ * fetch thousands of rows just to filter by date.
+ *
+ * Supported `range` shortcuts:
+ *   today        — since 00:00 today
+ *   yesterday    — 00:00 yesterday → 00:00 today
+ *   thisWeek     — since Monday 00:00
+ *   thisMonth    — since the 1st of this month
+ *   lastMonth    — from the 1st of last month to the 1st of this month
+ *   custom       — uses `from` / `to` ISO strings
+ */
+function buildDateRange(
+  range?: string,
+  from?: string,
+  to?: string,
+): { gte?: Date; lte?: Date } | null {
+    if (range === "custom") {
+        const out: { gte?: Date; lte?: Date } = {};
+        if (from) out.gte = new Date(from);
+        if (to) {
+            const d = new Date(to);
+            d.setHours(23, 59, 59, 999);
+            out.lte = d;
+        }
+        return Object.keys(out).length ? out : null;
+    }
+    const now = new Date();
+    if (range === "today") {
+        const d = new Date(now);
+        d.setHours(0, 0, 0, 0);
+        return { gte: d };
+    }
+    if (range === "yesterday") {
+        const start = new Date(now);
+        start.setDate(start.getDate() - 1);
+        start.setHours(0, 0, 0, 0);
+        const end = new Date(now);
+        end.setHours(0, 0, 0, 0);
+        return { gte: start, lte: end };
+    }
+    if (range === "thisWeek") {
+        const d = new Date(now);
+        const day = d.getDay();
+        const diff = (day === 0 ? 6 : day - 1); // Monday = 0
+        d.setDate(d.getDate() - diff);
+        d.setHours(0, 0, 0, 0);
+        return { gte: d };
+    }
+    if (range === "thisMonth") {
+        const d = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+        return { gte: d };
+    }
+    if (range === "lastMonth") {
+        const start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
+        const end = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+        return { gte: start, lte: end };
+    }
+    return null;
+}
+
 export class LoanController {
     // Create or aggregate a loan
     static async createLoan(req: AuthRequest, res: Response) {
@@ -92,10 +154,31 @@ export class LoanController {
                 return res.status(400).json({ error: 'No active business selected' });
             }
 
+            // Pagination + date range + status filter — server-side
+            const { range, from, to, status, customerId } = req.query as {
+                range?: string;
+                from?: string;
+                to?: string;
+                status?: string;
+                customerId?: string;
+            };
+            const page = Math.max(parseInt((req.query.page as string) || '1', 10) || 1, 1);
+            const pageSize = Math.min(
+                Math.max(parseInt((req.query.pageSize as string) || '20', 10) || 20, 1),
+                200,
+            );
+
             const where: any = { businessId };
-            if (branchId) {
-                where.branchId = branchId;
-            }
+            if (branchId) where.branchId = branchId;
+            if (status && status !== 'all') where.status = String(status).toUpperCase();
+            if (customerId) where.customerId = customerId;
+
+            // Date range filter — built once, applied to createdAt
+            const dateRange = buildDateRange(range, from, to);
+            if (dateRange) where.createdAt = dateRange;
+
+            // Count first for pagination metadata
+            const total = await prisma.loan.count({ where });
 
             const loans = await prisma.loan.findMany({
                 where,
@@ -112,10 +195,20 @@ export class LoanController {
                         }
                     }
                 },
-                orderBy: { createdAt: 'desc' }
+                orderBy: { createdAt: 'desc' },
+                skip: (page - 1) * pageSize,
+                take: pageSize,
             });
 
-            return res.json(loans);
+            return res.json({
+                data: loans,
+                meta: {
+                    total,
+                    page,
+                    pageSize,
+                    totalPages: Math.max(Math.ceil(total / pageSize), 1),
+                },
+            });
         } catch (error) {
             console.error('Get loans error:', error);
             return res.status(500).json({ error: 'Failed to fetch loans' });
@@ -127,6 +220,11 @@ export class LoanController {
         try {
             const id = req.params.id as string;
             const { amount, note, nextPaymentDate } = req.body;
+            const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
 
             const loan = await prisma.loan.findUnique({
                 where: { id }
@@ -134,6 +232,10 @@ export class LoanController {
 
             if (!loan) {
                 return res.status(404).json({ error: 'Loan not found' });
+            }
+
+            if (loan.businessId !== businessId) {
+                return res.status(403).json({ error: 'Forbidden: Access denied to this loan' });
             }
 
             const newPaidAmount = Number(loan.paidAmount) + Number(amount);
@@ -170,6 +272,15 @@ export class LoanController {
         try {
             const id = req.params.id as string;
             const { status } = req.body;
+            const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+
+            const loan = await prisma.loan.findUnique({ where: { id } });
+            if (!loan) return res.status(404).json({ error: 'Loan not found' });
+            if (loan.businessId !== businessId) return res.status(403).json({ error: 'Forbidden' });
 
             const updatedLoan = await prisma.loan.update({
                 where: { id },
@@ -187,6 +298,16 @@ export class LoanController {
     static async deleteLoan(req: AuthRequest, res: Response) {
         try {
             const id = req.params.id as string;
+            const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+
+            const loan = await prisma.loan.findUnique({ where: { id } });
+            if (!loan) return res.status(404).json({ error: 'Loan not found' });
+            if (loan.businessId !== businessId) return res.status(403).json({ error: 'Forbidden' });
+
             await prisma.loan.delete({
                 where: { id }
             });

@@ -4,6 +4,34 @@ import { prisma } from "./prisma";
 import { InvitationService } from "../services/invitationService";
 import { emailService } from "../services/emailService";
 import { expo } from "@better-auth/expo";
+import { Resend } from "resend";
+
+const resendApiKey = process.env.RESEND_API_KEY;
+const resend = resendApiKey ? new Resend(resendApiKey) : null;
+
+async function sendWithResend(args: {
+    to: string;
+    subject: string;
+    html: string;
+    text?: string;
+}) {
+    if (!resend) {
+        // Fall back to the existing SMTP/Mailtrap pipeline so dev still
+        // works without a Resend key.
+        return emailService.sendEmail(args);
+    }
+    const from = process.env.EMAIL_FROM || "onboarding@resend.dev";
+    const r = await resend.emails.send({
+        from,
+        to: args.to,
+        subject: args.subject,
+        html: args.html,
+        text: args.text,
+    });
+    if ((r as any).error) throw new Error((r as any).error.message ?? "Resend error");
+    console.info(`[Email] Resend accepted ${args.subject} for ${args.to} (id: ${(r as any).data?.id ?? "unknown"})`);
+    return r;
+}
 
 const getBaseURL = () => {
     // Force backend's own domain for OAuth redirect consistency
@@ -34,8 +62,29 @@ export const auth = betterAuth({
     },
     emailAndPassword: {
         enabled: true,
+        requireEmailVerification: true,
         async sendResetPassword(data, request) {
             await emailService.sendPasswordResetEmail(data.user.email, data.token);
+        },
+        async sendVerificationEmail(data: any, request: any) {
+            // Better Auth creates and stores the verification token. Use its
+            // signed URL so the link is consumed by the same auth handler.
+            const frontendUrl = process.env.FRONTEND_URL && process.env.FRONTEND_URL !== "*"
+                ? process.env.FRONTEND_URL
+                : "http://localhost:3000";
+            const url = data.url || `${frontendUrl}/verify-email?token=${encodeURIComponent(data.token)}&email=${encodeURIComponent(data.user.email)}`;
+            await sendWithResend({
+                to: data.user.email,
+                subject: "Verify your Najax POS email",
+                html: `<div style="font-family:sans-serif;max-width:560px;margin:0 auto;padding:24px">
+                          <h1 style="color:#10b981">Welcome to Najax POS</h1>
+                          <p>Hi ${data.user.name ?? ""},</p>
+                          <p>Tap the button below to verify your email and activate your 1-month free trial.</p>
+                          <a href="${url}" style="display:inline-block;background:#10b981;color:#062a1d;padding:12px 22px;border-radius:8px;font-weight:600;text-decoration:none;margin:18px 0">Verify email</a>
+                          <p style="color:#71717a;font-size:12px">If the button doesn't work, paste this link:<br>${url}</p>
+                        </div>`,
+                text: `Verify your Najax POS email: ${url}`,
+            });
         },
     },
     socialProviders: {
@@ -45,29 +94,37 @@ export const auth = betterAuth({
             // Redirect URI must point to the FRONTEND domain (proxied to backend via Next.js rewrites).
             // This is required because Railway's *.up.railway.app are on the public suffix list —
             // cookies cannot be shared between subdomains. Everything must flow through one domain.
-            redirectURI: `${process.env.FRONTEND_URL || "https://najax-pos-frontend-production.up.railway.app"}/api/auth/callback/google`,
+            redirectURI: `${process.env.FRONTEND_URL || "http://localhost:3000"}/api/auth/callback/google`,
             authorizeQuery: {
                 prompt: "select_account",
             }
         },
     },
     trustedOrigins: [
-        process.env.FRONTEND_URL || "https://najax-pos-frontend-production.up.railway.app",
-        process.env.BETTER_AUTH_URL || "https://najax-pos-production.up.railway.app",
-        "https://najax-pos-frontend-production.up.railway.app",
-        "https://najax-pos-production.up.railway.app",
-        "https://najax-backend-production.up.railway.app",
+        // Production origins (only used when FRONTEND_URL / BETTER_AUTH_URL are
+        // explicitly set — e.g. via .env on the deployed environment).
+        process.env.FRONTEND_URL || "http://localhost:3000",
+        process.env.BETTER_AUTH_URL || "http://localhost:5000",
+        // Local dev / Expo dev server origins are *always* trusted so the
+        // backend can be developed on any machine without ceremony.
+        "http://localhost:3000",
+        "http://localhost:5000",
+        "http://localhost:8081",  // Expo dev server
+        "http://localhost:19006", // Expo web
+        "http://10.0.2.2:8081",  // Android emulator → Expo dev server
+        // LAN IP for real-device dev (Expo Go on a phone). Set
+        // MOBILE_LAN_ORIGIN in your .env to your dev box's IP, e.g.
+        // MOBILE_LAN_ORIGIN="http://192.168.1.42:3000" — it will be added
+        // to the trusted-origins allow-list at boot.
+        ...(process.env.MOBILE_LAN_ORIGIN
+            ? [process.env.MOBILE_LAN_ORIGIN]
+            : []),
         "najaxapp://",
         "najaxapp://auth/callback",
         "najaxapp://dashboard",
         "najaxapp://(tabs)/dashboard",
         "exp://",
         "exp://*",
-        "http://localhost:3000",
-        "http://localhost:5000",
-        "http://localhost:8081",  // Expo dev server
-        "http://localhost:19006", // Expo web
-        "http://10.0.2.2:8081",  // Android emulator → Expo dev server
     ],
     advanced: {
         cookiePrefix: "najax",

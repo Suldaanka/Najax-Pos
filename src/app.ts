@@ -6,6 +6,7 @@ import { auth } from './lib/auth';
 
 // Routes
 import authRoutes from './routes/auth';
+import { AuthController } from './controllers/authController';
 import businessRoutes from './routes/business';
 import productRoutes from './routes/product';
 import staffRoutes from './routes/staff';
@@ -24,6 +25,12 @@ import auditRoutes from './routes/auditRoutes';
 import branchRoutes from './routes/branchRoutes';
 import refundRoutes from './routes/refundRoutes';
 import supplierRoutes from './routes/supplier';
+import expenseCategoryRoutes from './routes/expenseCategoryRoutes';
+import heldCartRoutes from './routes/heldCartRoutes';
+import stockTransferRoutes from './routes/stockTransferRoutes';
+import notificationRoutes from './routes/notificationRoutes';
+import unitRoutes from './routes/unitRoutes';
+import uploadRoutes from './routes/uploadRoutes';
 
 const app = express();
 
@@ -39,8 +46,8 @@ app.set('trust proxy', true);
 // CORS must come before Better Auth handler
 app.use(cors({
     origin: (origin, callback) => {
-        // Must echo back the actual origin (not '*') when using credentials: true
-        callback(null, origin || '*');
+        // Echo back actual origin or return true when origin is absent (mobile/same-origin/server-to-server)
+        callback(null, origin ? origin : true);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
@@ -49,12 +56,19 @@ app.use(cors({
 }));
 
 // Better Auth handler MUST be mounted before express.json()
+// These custom verification-code endpoints must be parsed and handled first;
+// otherwise Better Auth's catch-all consumes them before the custom routes run.
+app.post('/api/auth/verify-email/send-code', express.json(), AuthController.sendVerificationCode);
+app.post('/api/auth/verify-email/code', express.json(), AuthController.verifyCode);
 app.use('/api/auth', (req, res) => toNodeHandler(auth)(req, res));
 
 app.use(helmet());
-app.use(express.json());
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Mount Routes
+app.use('/api/units', unitRoutes);
+app.use('/api/upload', uploadRoutes);
 app.use('/api/business', businessRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/staff', staffRoutes);
@@ -73,6 +87,10 @@ app.use('/api/audit-logs', auditRoutes);
 app.use('/api/branches', branchRoutes);
 app.use('/api/refunds', refundRoutes);
 app.use('/api/suppliers', supplierRoutes);
+app.use('/api/expense-categories', expenseCategoryRoutes);
+app.use('/api/held-carts', heldCartRoutes);
+app.use('/api/stock-transfers', stockTransferRoutes);
+app.use('/api/notifications', notificationRoutes);
 app.use('/api', authRoutes); // Custom auth routes
 
 // Error handling middleware

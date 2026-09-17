@@ -1,28 +1,21 @@
-import { Request, Response } from 'express';
-import { auth } from '../lib/auth';
+import { Response } from 'express';
+import { AuthRequest } from '../middlewares/authMiddleware';
 import { prisma } from '../lib/prisma';
 import { emailService } from '../services/emailService';
+import { SubscriptionService } from '../services/subscriptionService';
 import crypto from 'crypto';
-
-import { fromNodeHeaders } from "better-auth/node";
 
 export class InvitationController {
     // Invite staff member (Owner only)
-    static async inviteStaff(req: Request, res: Response) {
+    static async inviteStaff(req: AuthRequest, res: Response) {
         console.log('--- Invite Staff Debug ---');
         console.log('Body:', JSON.stringify(req.body));
         console.log('Headers:', JSON.stringify(req.headers));
 
         try {
-            const session = await auth.api.getSession({
-                headers: fromNodeHeaders(req.headers)
-            });
-
-            console.log('Session found:', !!session);
-            if (session) console.log('User ID:', session.user.id);
-
-            if (!session) {
-                return res.status(401).json({ error: 'Not authenticated', details: 'No session found' });
+            const userId = req.user?.id;
+            if (!userId) {
+                return res.status(401).json({ error: 'Not authenticated', details: 'No active session' });
             }
 
             const { email, role, branchId } = req.body;
@@ -40,7 +33,7 @@ export class InvitationController {
 
             // Get user's active business
             const user = await prisma.user.findUnique({
-                where: { id: session.user.id }
+                where: { id: userId }
             });
 
             console.log('User activeBusinessId:', user?.activeBusinessId);
@@ -73,6 +66,12 @@ export class InvitationController {
 
             if (!membership || membership.role !== 'OWNER') {
                 return res.status(403).json({ error: 'Only business owners can invite staff' });
+            }
+
+            // Enforce staff limits
+            const staffCheck = await SubscriptionService.canAddStaff(business.id);
+            if (!staffCheck.allowed) {
+                return res.status(403).json({ error: staffCheck.message || 'Staff limit reached for your plan.' });
             }
 
             // Check if user already exists in the business
@@ -218,13 +217,11 @@ export class InvitationController {
     }
 
     // Accept invitation
-    static async acceptInvitation(req: Request, res: Response) {
+    static async acceptInvitation(req: AuthRequest, res: Response) {
         try {
-            const session = await auth.api.getSession({
-                headers: fromNodeHeaders(req.headers)
-            });
+            const userId = req.user?.id;
 
-            if (!session) {
+            if (!userId) {
                 return res.status(401).json({ error: 'Not authenticated' });
             }
 
@@ -273,7 +270,7 @@ export class InvitationController {
 
             // Get current user
             const user = await prisma.user.findUnique({
-                where: { id: session.user.id }
+                where: { id: userId }
             });
 
             if (!user) {
@@ -334,18 +331,16 @@ export class InvitationController {
         }
     }
 
-    static async listInvitations(req: Request, res: Response) {
+    static async listInvitations(req: AuthRequest, res: Response) {
         try {
-            const session = await auth.api.getSession({
-                headers: fromNodeHeaders(req.headers)
-            });
+            const userId = req.user?.id;
 
-            if (!session) {
+            if (!userId) {
                 return res.status(401).json({ error: 'Not authenticated' });
             }
 
             const { businessId, branchId } = req.query as { businessId?: string, branchId?: string };
-            const activeBusinessId = businessId || (session.user as any).activeBusinessId;
+            const activeBusinessId = businessId || req.user?.activeBusinessId;
 
             if (!activeBusinessId) {
                 return res.status(400).json({ error: 'No active business found' });
@@ -353,8 +348,8 @@ export class InvitationController {
 
             const membership = await prisma.businessMember.findFirst({
                 where: {
-                    userId: session.user.id,
-                    businessId: businessId
+                    userId,
+                    businessId: activeBusinessId
                 }
             });
 
@@ -390,18 +385,16 @@ export class InvitationController {
     }
     
     // List invitations for the current user
-    static async listMyInvitations(req: Request, res: Response) {
+    static async listMyInvitations(req: AuthRequest, res: Response) {
         try {
-            const session = await auth.api.getSession({
-                headers: fromNodeHeaders(req.headers)
-            });
+            const userId = req.user?.id;
 
-            if (!session) {
+            if (!userId) {
                 return res.status(401).json({ error: 'Not authenticated' });
             }
 
             const user = await prisma.user.findUnique({
-                where: { id: session.user.id }
+                where: { id: userId }
             });
 
             if (!user) {
@@ -434,20 +427,18 @@ export class InvitationController {
     }
 
     // Revoke invitation (Owner only)
-    static async revokeInvitation(req: Request, res: Response) {
+    static async revokeInvitation(req: AuthRequest, res: Response) {
         try {
-            const session = await auth.api.getSession({
-                headers: fromNodeHeaders(req.headers)
-            });
+            const userId = req.user?.id;
 
-            if (!session) {
+            if (!userId) {
                 return res.status(401).json({ error: 'Not authenticated' });
             }
 
             const invitationId = req.params.id as string;
 
             const user = await prisma.user.findUnique({
-                where: { id: session.user.id }
+                where: { id: userId }
             });
 
             if (!user?.activeBusinessId) {

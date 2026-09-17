@@ -24,21 +24,27 @@ model User {
   sessions         Session[]
   auditLogs        AuditLog[]
   refunds          Refund[]
+  heldCarts        HeldCart[]
+  transfersRequested StockTransfer[] @relation("TransferRequestedBy")
+  transfersCompleted StockTransfer[] @relation("TransferCompletedBy")
+  notifications    Notification[]
+  branchesManaged  Branch[]    @relation("BranchManager")
 
   @@index([activeBusinessId])
 }
 
 model BusinessMember {
-  id         String   @id @default(cuid())
+  id         String               @id @default(cuid())
   userId     String
   businessId String
-  role       Role     @default(STAFF)
+  role       Role                 @default(STAFF)
   branchId   String?
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
-  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  branch     Branch?  @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  status     BusinessMemberStatus @default(ACTIVE)
+  createdAt  DateTime             @default(now())
+  updatedAt  DateTime             @updatedAt
+  business   Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  user       User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch     Branch?              @relation(fields: [branchId], references: [id], onDelete: SetNull)
 
   @@unique([userId, businessId])
   @@index([userId])
@@ -72,6 +78,12 @@ model Account {
   refreshTokenExpiresAt DateTime?
   scope                 String?
   password              String?
+  // Better Auth 1.5+ writes `issuer` on credential sign-ups (the OAuth/IdP
+  // issuer URL, or "local:credential" for email/password accounts). The
+  // 20260307111111_add_better_auth migration predated this column, so signup
+  // was 500-ing on `Unknown argument "issuer"`. Added by 20260904120000
+  // (see migration file).
+  issuer                String?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
   user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -122,9 +134,11 @@ model Business {
   primaryColor       String?
   users              BusinessMember[]
   categories         Category[]
+  brands             Brand[]
   customers          Customer[]
   exchangeRates      ExchangeRate[]
   expenses           Expense[]
+  expenseCategories  ExpenseCategory[]
   invitations        Invitation[]
   loans              Loan[]
   products           Product[]
@@ -135,8 +149,12 @@ model Business {
   suppliers          Supplier[]
   stockLogs          StockLog[]
   branches           Branch[]
+  heldCarts          HeldCart[]
+  stockTransfers     StockTransfer[]
   auditLogs          AuditLog[]
   refunds            Refund[]
+  notifications      Notification[]
+  units              Unit[]
 }
 
 model RecurringExpense {
@@ -154,7 +172,7 @@ model RecurringExpense {
 model Subscription {
   id                  String             @id @default(cuid())
   businessId          String
-  plan                String
+  plan                SubscriptionPlan  @default(FREE)
   startDate           DateTime           @default(now())
   endDate             DateTime
   status              SubscriptionStatus @default(ACTIVE)
@@ -178,8 +196,18 @@ enum PaymentStatus {
 model Product {
   id                String           @id @default(cuid())
   businessId        String
+  // Branch that OWNS this product (spec §1.3 / §4 — products are branch-scoped).
+  // Nullable for backward compat: rows created before this column was added get
+  // backfilled to their business's Main Branch in migration
+  // `20260906110000_branch_owned_products`.
+  branchId          String?
+  // If this product was cloned from another branch via the import-products
+  // workflow, the source branch id is recorded here for traceability.
+  sourceBranchId    String?
+  sourceProductId   String?
   name              String
   categoryId        String?
+  brandId           String?
   barcode           String?
   description       String?
   piecesPerCarton   Int?
@@ -188,22 +216,37 @@ model Product {
   stockQuantity     Decimal          @default(0)
   lowStockThreshold Int              @default(5)
   unit              String?          @default("pcs")
+  unitId            String?
+  imageUrl          String?
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
   piecesPerBag      Int?
   wholesalePrice    Decimal?
   minWholesaleQty   Decimal?         @default(0)
   business          Business         @relation(fields: [businessId], references: [id])
+  branch            Branch?          @relation("ProductBranch", fields: [branchId], references: [id], onDelete: Cascade)
+  sourceBranch      Branch?          @relation("ProductSourceBranch", fields: [sourceBranchId], references: [id], onDelete: SetNull)
+  sourceProduct     Product?         @relation("ProductSource", fields: [sourceProductId], references: [id], onDelete: SetNull)
+  clonedFrom        Product[]        @relation("ProductSource")
   category          Category?        @relation(fields: [categoryId], references: [id])
+  brand             Brand?           @relation(fields: [brandId], references: [id], onDelete: SetNull)
+  unitRef           Unit?            @relation("ProductUnitRef", fields: [unitId], references: [id], onDelete: SetNull)
+  units             ProductUnit[]
+  images            ProductImage[]
   purchaseItems     PurchaseItem[]
   saleItems         SaleItem[]
+  heldCartItems     HeldCartItem[]
+  stockTransferItems StockTransferItem[]
   stockLogs         StockLog[]
   inventoryLevels   InventoryLevel[]
   refundItems       RefundItem[]
 
   @@unique([businessId, barcode])
   @@index([businessId])
+  @@index([branchId])
   @@index([categoryId])
+  @@index([brandId])
+  @@index([sourceProductId])
 }
 
 model Category {
@@ -232,6 +275,7 @@ model Customer {
   branch        Branch?  @relation(fields: [branchId], references: [id])
   loans         Loan[]
   sales         Sale[]
+  heldCarts     HeldCart[]
 
   @@index([businessId])
   @@index([branchId])
@@ -268,13 +312,17 @@ model Sale {
 }
 
 model SaleItem {
-  id        String  @id @default(cuid())
-  saleId    String
-  productId String
-  quantity  Decimal
-  price     Decimal
-  product   Product @relation(fields: [productId], references: [id])
-  sale      Sale    @relation(fields: [saleId], references: [id])
+  id            String       @id @default(cuid())
+  saleId        String
+  productId     String
+  productUnitId String?
+  unitName      String?       // snapshotted at sale time
+  quantity      Decimal
+  baseQty       Decimal?      // quantity converted to base unit (piece-equivalent)
+  price         Decimal
+  product       Product      @relation(fields: [productId], references: [id])
+  productUnit   ProductUnit? @relation(fields: [productUnitId], references: [id], onDelete: SetNull)
+  sale          Sale         @relation(fields: [saleId], references: [id], onDelete: Cascade)
 
   @@index([saleId])
   @@index([productId])
@@ -323,7 +371,11 @@ model Expense {
   userId      String
   amount      Decimal
   description String
+  // Legacy free-text category (kept for backward-compat with existing rows).
   category    String?
+  // New: foreign key to the ExpenseCategory registry (spec §17–18).
+  categoryId  String?
+  categoryRef ExpenseCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   date        DateTime @default(now())
   createdAt   DateTime @default(now())
   business    Business @relation(fields: [businessId], references: [id])
@@ -333,6 +385,7 @@ model Expense {
   @@index([businessId])
   @@index([userId])
   @@index([branchId])
+  @@index([categoryId])
 }
 
 model Supplier {
@@ -400,8 +453,19 @@ model ExchangeRate {
 
 enum Role {
   OWNER
+  MANAGER
+  BRANCH_MANAGER
+  SELLER
+  INVENTORY_MANAGER
+  ACCOUNTANT
   STAFF
   PLATFORM_ADMIN
+}
+
+enum BusinessMemberStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
 }
 
 enum SubscriptionStatus {
@@ -409,6 +473,13 @@ enum SubscriptionStatus {
   INACTIVE
   PAST_DUE
   CANCELED
+}
+
+enum SubscriptionPlan {
+  FREE
+  BASIC
+  MIDDLE
+  PREMIUM
 }
 
 enum SaleType {
@@ -466,8 +537,12 @@ model Branch {
   id         String   @id @default(cuid())
   businessId String
   name       String
+  code       String?  // short identifier (e.g. "MOG", "HARG") — used in receipt headers
   address    String?
   phone      String?
+  managerId  String?  // User.id of the branch manager (spec §2)
+  manager    User?    @relation("BranchManager", fields: [managerId], references: [id], onDelete: SetNull)
+  status     String   @default("ACTIVE") // ACTIVE / INACTIVE
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
   isMain     Boolean  @default(false)
@@ -480,12 +555,19 @@ model Branch {
   purchases       Purchase[]
   expenses        Expense[]
   stockLogs       StockLog[]
+  heldCarts       HeldCart[]
   staff           BusinessMember[]
   customers       Customer[]
   refunds         Refund[]
   invitations     Invitation[]
+  transfersOut    StockTransfer[]   @relation("FromBranch")
+  transfersIn     StockTransfer[]   @relation("ToBranch")
+  products        Product[]         @relation("ProductBranch")
+  importedProducts Product[]        @relation("ProductSourceBranch")
+  notifications   Notification[]
 
   @@index([businessId])
+  @@index([managerId])
 }
 
 model InventoryLevel {
@@ -558,4 +640,239 @@ model RefundItem {
 
   @@index([refundId])
   @@index([productId])
+}
+
+// =========================================================================
+// PHASE 1 ADDITIONS — multi-branch / catalog / unit / inventory ledger /
+// expense categories / held carts / stock transfers / notifications
+// =========================================================================
+
+// Brand — optional product grouping beyond Category (spec §1.3, §42).
+model Brand {
+  id         String    @id @default(cuid())
+  businessId String
+  name       String
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  business   Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  products   Product[]
+
+  @@unique([businessId, name])
+  @@index([businessId])
+}
+
+// ProductImage — optional, references the catalog product so an image is
+// shared across branches (spec §41).
+model ProductImage {
+  id        String   @id @default(cuid())
+  productId String
+  url       String
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+}
+
+// ProductUnit — selling units per product (piece / carton / box / pack etc.)
+// with explicit conversion to the product's base unit. Spec §20.
+model ProductUnit {
+  id              String  @id @default(cuid())
+  productId       String
+  name            String // "Piece", "Carton", "Bag"
+  abbreviation    String? // "pcs", "ctn"
+  baseUnitQty     Decimal // how many base units this unit equals (e.g. 1 Carton = 24 pieces)
+  sellingPrice    Decimal? // price override; falls back to Product.sellingPrice when null
+  isBaseUnit      Boolean @default(false)
+  barcode         String? // per-unit barcode (spec §21)
+
+  product Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  cartItems    SaleItem[]
+  heldCartItems    HeldCartItem[]
+  transferItems    StockTransferItem[]
+
+  @@unique([productId, name])
+  @@index([productId])
+  @@index([barcode])
+}
+
+model ExpenseCategory {
+  id         String    @id @default(cuid())
+  businessId String
+  name       String
+  isSystem   Boolean   @default(false) // built-in defaults shipped with the app
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  business   Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  expenses   Expense[]
+
+  @@unique([businessId, name])
+  @@index([businessId])
+}
+
+// HeldCart — cashier holds the current sale to serve another customer
+// (spec §23–24). Inventory is NOT deducted until the sale completes.
+model HeldCart {
+  id          String         @id @default(cuid())
+  businessId  String
+  branchId    String?
+  staffId     String?
+  customerId  String?
+  customerName String?       // captured at hold-time in case customer is later deleted
+  note        String?
+  totalAmount Decimal        @default(0)
+  items       HeldCartItem[]
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  business Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch?   @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  staff    User?     @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  @@index([businessId])
+  @@index([branchId])
+  @@index([staffId])
+}
+
+model HeldCartItem {
+  id             String  @id @default(cuid())
+  heldCartId     String
+  productId      String
+  productUnitId  String?
+  quantity       Decimal
+  unitPrice      Decimal
+  unitName       String // snapshotted at hold-time in case product unit is later deleted
+  productName    String // snapshotted at hold-time
+
+  heldCart     HeldCart    @relation(fields: [heldCartId], references: [id], onDelete: Cascade)
+  product      Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productUnit  ProductUnit? @relation(fields: [productUnitId], references: [id], onDelete: SetNull)
+
+  @@index([heldCartId])
+}
+
+// StockTransfer — moves actual inventory between branches (spec §8).
+// Distinct from ProductImport (which only makes a product AVAILABLE in a
+// branch without moving stock).
+model StockTransfer {
+  id              String              @id @default(cuid())
+  businessId      String
+  fromBranchId    String
+  toBranchId      String
+  requestedById   String?
+  completedById   String?
+  status          StockTransferStatus @default(PENDING)
+  note            String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  completedAt     DateTime?
+  items           StockTransferItem[]
+
+  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  fromBranch  Branch   @relation("FromBranch", fields: [fromBranchId], references: [id], onDelete: Cascade)
+  toBranch    Branch   @relation("ToBranch", fields: [toBranchId], references: [id], onDelete: Cascade)
+  requestedBy User?    @relation("TransferRequestedBy", fields: [requestedById], references: [id], onDelete: SetNull)
+  completedBy User?    @relation("TransferCompletedBy", fields: [completedById], references: [id], onDelete: SetNull)
+
+  @@index([businessId])
+  @@index([fromBranchId])
+  @@index([toBranchId])
+}
+
+enum StockTransferStatus {
+  DRAFT
+  PENDING
+  APPROVED
+  IN_TRANSIT
+  COMPLETED
+  CANCELLED
+}
+
+model StockTransferItem {
+  id              String  @id @default(cuid())
+  transferId      String
+  productId       String
+  productUnitId   String?
+  quantity        Decimal
+  baseQty         Decimal // quantity converted to base unit
+  unitName        String
+
+  transfer    StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  product     Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productUnit ProductUnit?  @relation(fields: [productUnitId], references: [id], onDelete: SetNull)
+
+  @@index([transferId])
+  @@index([productId])
+}
+
+// Notification — low-stock, loan due, subscription expiry, etc. (spec §39)
+model Notification {
+  id         String           @id @default(cuid())
+  businessId String
+  branchId   String?
+  userId     String?
+  type       NotificationType
+  title      String
+  body       String
+  read       Boolean          @default(false)
+  actionUrl  String?
+  createdAt  DateTime         @default(now())
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch?  @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  user     User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+  @@index([branchId])
+  @@index([userId])
+  @@index([read])
+}
+
+enum NotificationType {
+  LOW_STOCK
+  OUT_OF_STOCK
+  LOAN_DUE
+  LOAN_OVERDUE
+  SUBSCRIPTION_EXPIRING
+  SUBSCRIPTION_EXPIRED
+  PAYMENT_APPROVED
+  PAYMENT_REJECTED
+  STOCK_TRANSFER
+  PURCHASE_BALANCE
+  SECURITY_ALERT
+  SYSTEM
+}
+
+// Extend StockLogType with OPENING_STOCK and IMPORT for the new inventory
+// ledger actions (spec §30, §32).
+//   - OPENING_STOCK: recorded once when a branch first receives stock.
+//   - IMPORT:        recorded when the same product is newly made available
+//                    in a branch via the import-products workflow (stock 0,
+//                    distinct from transfers).
+// TRANSFER is reused for both source-side (TRANSFER) and destination-side
+// (still TRANSFER, but signed by quantity sign). Real transfer detail is
+// in StockTransfer; this log row is just the inventory movement.
+
+// Unit — measurement units for inventory tracking & conversion
+model Unit {
+  id          String   @id @default(cuid())
+  businessId  String?
+  name        String
+  code        String
+  category    String   // "Quantity" | "Packaging" | "Weight" | "Volume" | "Length"
+  description String?
+  unitCount   Decimal? @default(1) // default quantity multiplier / base (e.g. Dozen = 12, Carton = 24, Piece = 1)
+  isActive    Boolean  @default(true)
+  isSystem    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  business    Business? @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  products    Product[] @relation("ProductUnitRef")
+
+  @@unique([businessId, name])
+  @@unique([businessId, code])
+  @@index([businessId])
+  @@index([category])
 }
