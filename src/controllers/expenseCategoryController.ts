@@ -1,28 +1,11 @@
 // ExpenseCategory controller — spec §17, §18.
 //
-// Every expense must reference a real ExpenseCategory record. A static
-// catalogue of system-default categories (Rent, Salary, Electricity,
-// etc.) is seeded per business on first read so the UI can present
-// sensible defaults without forcing the owner to create them.
+// Every expense must reference a real ExpenseCategory record. Categories are
+// explicitly created by the business owner; listing must not mutate data.
 
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
-
-const SYSTEM_DEFAULTS = [
-    'Rent',
-    'Salary',
-    'Electricity',
-    'Water',
-    'Internet',
-    'Transport',
-    'Supplies',
-    'Maintenance',
-    'Marketing',
-    'Taxes',
-    'Bank/Payment Fees',
-    'Other',
-];
 
 export class ExpenseCategoryController {
     static async list(req: AuthRequest, res: Response) {
@@ -33,16 +16,6 @@ export class ExpenseCategoryController {
             if (!user?.activeBusinessId) {
                 return res.status(400).json({ error: 'No active business selected' });
             }
-
-            // Idempotent seed of the system defaults.
-            await prisma.expenseCategory.createMany({
-                data: SYSTEM_DEFAULTS.map((name) => ({
-                    businessId: user.activeBusinessId!,
-                    name,
-                    isSystem: true,
-                })),
-                skipDuplicates: true,
-            });
 
             const categories = await prisma.expenseCategory.findMany({
                 where: { businessId: user.activeBusinessId },

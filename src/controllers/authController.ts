@@ -15,15 +15,6 @@ export class AuthController {
                 headers: req.headers as any
             });
 
-            if (result && result.user) {
-                // Automatically trigger verification email on signup
-                try {
-                    await AuthController.internalSendVerificationEmail(result.user.email);
-                } catch (emailError) {
-                    console.error('Failed to send initial verification email:', emailError);
-                }
-            }
-
             return res.status(201).json(result);
         } catch (error: any) {
             console.error('Sign up error:', error);

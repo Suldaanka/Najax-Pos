@@ -62,6 +62,16 @@ export class BranchController {
 
             const branches = await prisma.branch.findMany({
                 where: { businessId: user.activeBusinessId },
+                include: {
+                    manager: { select: { id: true, name: true } },
+                    _count: {
+                        select: {
+                            staff: true,
+                            inventoryLevels: true,
+                            products: true,
+                        },
+                    },
+                },
             });
 
             return res.json(branches);
