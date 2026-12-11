@@ -1,0 +1,41 @@
+{
+  "name": "@najax/shared",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./unit-policy": {
+      "types": "./unit-policy.d.ts",
+      "default": "./unit-policy.js"
+    },
+    "./measurement": {
+      "types": "./measurement.d.ts",
+      "default": "./measurement.js"
+    },
+    "./plans": {
+      "types": "./plans.d.ts",
+      "default": "./plans.js"
+    },
+    "./dashboard": {
+      "types": "./dashboard.d.ts",
+      "default": "./dashboard.js"
+    },
+    "./local-store": {
+      "types": "./local-store.d.ts",
+      "default": "./local-store.js"
+    },
+    "./offline-client": {
+      "types": "./offline-client.d.ts",
+      "default": "./offline-client.js"
+    },
+    "./browser-store": {
+      "types": "./browser-store.d.ts",
+      "default": "./browser-store.js"
+    }
+  },
+  "dependencies": {
+    "decimal.js": "^10.6.0"
+  }
+}

@@ -16,7 +16,7 @@
   "type": "commonjs",
   "dependencies": {
     "@better-auth/expo": "^1.5.1",
-    "@najax/shared": "file:../Najax Project/packages/shared",
+    "@najax/shared": "file:./packages/shared",
     "@prisma/client": "^6.19.3",
     "@types/bcrypt": "^6.0.0",
     "@types/nodemailer": "^7.0.9",
