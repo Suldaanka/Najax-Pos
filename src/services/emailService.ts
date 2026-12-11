@@ -1,4 +1,4 @@
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { Resend } from 'resend';
 
 interface EmailOptions {
@@ -9,7 +9,7 @@ interface EmailOptions {
 }
 
 class EmailService {
-    private transporter: nodemailer.Transporter;
+    private transporter: Transporter;
     private resend: Resend | null;
 
     constructor() {
@@ -176,6 +176,21 @@ class EmailService {
                 </div>
             `,
             text: `Your Najax POS verification code is ${code}. It expires in 15 minutes.`,
+        });
+    }
+
+    async sendPasswordResetCode(email: string, code: string): Promise<void> {
+        await this.sendEmail({
+            to: email,
+            subject: 'Your Najax POS password reset code',
+            html: `
+                <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px">
+                    <h1 style="color:#10B981">Reset your password</h1>
+                    <p>Enter this code in Najax POS to choose a new password:</p>
+                    <p style="font-size:32px;letter-spacing:8px;font-weight:700;color:#10B981">${code}</p>
+                    <p>This code expires in 15 minutes. If you did not request a password reset, you can ignore this email.</p>
+                </div>`,
+            text: `Your Najax POS password reset code is ${code}. It expires in 15 minutes.`,
         });
     }
 

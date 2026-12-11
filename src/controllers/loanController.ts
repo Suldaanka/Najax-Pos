@@ -1,6 +1,9 @@
 import { Response } from 'express';
+import crypto from 'node:crypto';
+import Decimal from 'decimal.js';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
+import { postLoanPayment } from '../services/financialPosting';
 
 /**
  * Build a Prisma date-range filter from a `range` shortcut or an
@@ -219,7 +222,7 @@ export class LoanController {
     static async recordPayment(req: AuthRequest, res: Response) {
         try {
             const id = req.params.id as string;
-            const { amount, note, nextPaymentDate } = req.body;
+            const { amount, note, nextPaymentDate, accountId, paymentMethod, currency } = req.body;
             const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
 
             if (!businessId) {
@@ -238,26 +241,64 @@ export class LoanController {
                 return res.status(403).json({ error: 'Forbidden: Access denied to this loan' });
             }
 
-            const newPaidAmount = Number(loan.paidAmount) + Number(amount);
-            const status = newPaidAmount >= Number(loan.totalAmount) ? 'PAID' : 'PARTIAL';
+            const paymentAmount = new Decimal(amount || 0);
+            if (!paymentAmount.isFinite() || paymentAmount.lte(0)) {
+                return res.status(400).json({ error: 'Payment amount must be greater than zero' });
+            }
+            const outstanding = new Decimal(loan.totalAmount).minus(new Decimal(loan.paidAmount));
+            if (paymentAmount.gt(outstanding)) {
+                return res.status(400).json({
+                    error: 'Payment exceeds the outstanding loan balance',
+                });
+            }
 
-            const updatedLoan = await prisma.loan.update({
-                where: { id },
-                data: {
-                    paidAmount: newPaidAmount,
-                    status,
-                    nextPaymentDate: nextPaymentDate ? new Date(nextPaymentDate) : (loan as any).nextPaymentDate,
-                    items: {
-                        create: {
-                            amount,
-                            type: 'PAYMENT',
-                            note
+            const paymentCurrency = String(currency || 'USD').toUpperCase();
+            const paymentKey = `${loan.id}-${crypto.randomUUID()}`;
+
+            // Loan collection and sale creation share one transaction: money in
+            // and the receivable reduction must both happen or neither does.
+            const updatedLoan = await prisma.$transaction(async (tx) => {
+                const newPaidAmount = new Decimal(loan.paidAmount).plus(paymentAmount);
+                const status = newPaidAmount.gte(new Decimal(loan.totalAmount)) ? 'PAID' : 'PARTIAL';
+
+                const updated = await tx.loan.update({
+                    where: { id },
+                    data: {
+                        paidAmount: newPaidAmount,
+                        status,
+                        nextPaymentDate: nextPaymentDate ? new Date(nextPaymentDate) : (loan as any).nextPaymentDate,
+                        items: {
+                            create: {
+                                amount: paymentAmount,
+                                type: 'PAYMENT',
+                                note
+                            }
                         }
+                    },
+                    include: {
+                        items: true
                     }
-                },
-                include: {
-                    items: true
+                });
+
+                // Records which account received the cash. Settling a
+                // receivable is collection, not revenue — no income is
+                // recognised here.
+                const posting = await postLoanPayment(tx, {
+                    businessId,
+                    branchId: loan.branchId,
+                    loanId: loan.id,
+                    paymentKey,
+                    amount: paymentAmount,
+                    currency: paymentCurrency,
+                    financialAccountId: accountId || null,
+                    paymentMethod: paymentMethod || 'CASH',
+                    createdById: req.user.id,
+                });
+                if (posting.status === 'UNPOSTED') {
+                    console.warn(`Loan payment ${paymentKey} not posted: ${posting.reason}`);
                 }
+
+                return updated;
             });
 
             return res.json(updatedLoan);

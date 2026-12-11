@@ -41,6 +41,15 @@ const getBaseURL = () => {
     return baseUrl;
 };
 
+const getGoogleCallbackURL = () => {
+    const frontendUrl = process.env.FRONTEND_URL?.trim();
+    const origin = frontendUrl && frontendUrl !== "*"
+        ? frontendUrl.replace(/\/+$/, "")
+        : process.env.NODE_ENV === "production"
+            ? "https://najax.app"
+            : getBaseURL().replace(/\/api\/auth$/, "");
+    return `${origin}/api/auth/callback/google`;
+};
 export const auth = betterAuth({
     plugins: [
         expo()
@@ -62,17 +71,25 @@ export const auth = betterAuth({
     },
     emailAndPassword: {
         enabled: true,
-        requireEmailVerification: true,
+        // Disable email verification in development so devs can sign in
+        // immediately after creating an account. Production sets
+        // REQUIRE_EMAIL_VERIFICATION=true via the deployment env.
+        requireEmailVerification: process.env.REQUIRE_EMAIL_VERIFICATION === 'true',
         async sendResetPassword(data, request) {
             await emailService.sendPasswordResetEmail(data.user.email, data.token);
         },
-        async sendVerificationEmail(data: any, request: any) {
-            // Better Auth creates and stores the verification token. Use its
-            // signed URL so the link is consumed by the same auth handler.
+    },
+    // Better Auth reads this at the top level. Keeping it under
+    // emailAndPassword made verified accounts impossible to reach: sign-in
+    // returned EMAIL_NOT_VERIFIED with no usable verification sender.
+    emailVerification: {
+        sendOnSignUp: false, // The web/mobile forms send the six-digit code.
+        sendOnSignIn: false,
+        async sendVerificationEmail(data: any) {
             const frontendUrl = process.env.FRONTEND_URL && process.env.FRONTEND_URL !== "*"
                 ? process.env.FRONTEND_URL
                 : "http://localhost:3000";
-            const url = data.url || `${frontendUrl}/verify-email?token=${encodeURIComponent(data.token)}&email=${encodeURIComponent(data.user.email)}`;
+            const url = `${frontendUrl.replace(/\/$/, '')}/verify-email?token=${encodeURIComponent(data.token)}&email=${encodeURIComponent(data.user.email)}`;
             await sendWithResend({
                 to: data.user.email,
                 subject: "Verify your Najax POS email",
@@ -91,10 +108,9 @@ export const auth = betterAuth({
         google: {
             clientId: process.env.GOOGLE_CLIENT_ID || "",
             clientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
-            // Redirect URI must point to the FRONTEND domain (proxied to backend via Next.js rewrites).
-            // This is required because Railway's *.up.railway.app are on the public suffix list —
-            // cookies cannot be shared between subdomains. Everything must flow through one domain.
-            redirectURI: `${process.env.FRONTEND_URL || "http://localhost:3000"}/api/auth/callback/google`,
+            // Use the deployed frontend proxy so OAuth callbacks stay on najax.app.
+            // When FRONTEND_URL is unset or a wildcard, production falls back to najax.app.
+            redirectURI: getGoogleCallbackURL(),
             authorizeQuery: {
                 prompt: "select_account",
             }

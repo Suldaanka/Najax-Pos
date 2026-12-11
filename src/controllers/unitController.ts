@@ -2,293 +2,101 @@ import { Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 
-export const DEFAULT_UNITS = [
-  // Quantity
-  { name: 'Piece', code: 'pcs', category: 'Quantity', description: 'Individual item or piece', unitCount: 1 },
-  { name: 'Unit', code: 'unit', category: 'Quantity', description: 'Single unit', unitCount: 1 },
-  { name: 'Item', code: 'item', category: 'Quantity', description: 'Single merchandise item', unitCount: 1 },
-
-  // Packaging
-  { name: 'Carton', code: 'ctn', category: 'Packaging', description: 'Standard shipping carton', unitCount: 24 },
-  { name: 'Box', code: 'box', category: 'Packaging', description: 'Storage or retail box', unitCount: 10 },
-  { name: 'Pack', code: 'pk', category: 'Packaging', description: 'Multipack packaging', unitCount: 6 },
-  { name: 'Dozen', code: 'doz', category: 'Packaging', description: 'Package containing 12 pieces', unitCount: 12 },
-  { name: 'Case', code: 'cs', category: 'Packaging', description: 'Wholesale case packaging', unitCount: 24 },
-
-  // Weight
-  { name: 'Gram', code: 'g', category: 'Weight', description: 'Metric gram', unitCount: 1 },
-  { name: 'Kilogram', code: 'kg', category: 'Weight', description: 'Standard metric kilogram (1000g)', unitCount: 1 },
-  { name: 'Milligram', code: 'mg', category: 'Weight', description: 'Metric milligram (0.001g)', unitCount: 0.001 },
-  { name: 'Ton', code: 't', category: 'Weight', description: 'Metric ton (1000kg)', unitCount: 1000 },
-
-  // Volume
-  { name: 'Milliliter', code: 'ml', category: 'Volume', description: 'Metric milliliter', unitCount: 1 },
-  { name: 'Liter', code: 'L', category: 'Volume', description: 'Standard metric liter (1000ml)', unitCount: 1 },
-
-  // Length
-  { name: 'Centimeter', code: 'cm', category: 'Length', description: 'Metric centimeter', unitCount: 1 },
-  { name: 'Meter', code: 'm', category: 'Length', description: 'Metric meter (100cm)', unitCount: 1 },
+export const DEFAULT_UNITS: Array<{ name: string; code: string; measurementType?:string }> = [
+    { name: 'Piece', code: 'pcs' }, { name: 'Box', code: 'box' }, { name: 'Carton', code: 'ctn' },
+    { name: 'Dozen', code: 'doz' }, { name: 'Kilogram', code: 'kg', measurementType:'WEIGHT' }, { name: 'Liter', code: 'L', measurementType:'VOLUME' },
+    { name: 'Pack', code: 'pk' }, { name: 'Bottle', code: 'btl' }, { name: 'Gram', code: 'g', measurementType:'WEIGHT' }, { name: 'Milliliter', code: 'ml', measurementType:'VOLUME' },
 ];
 
+const publicUnit = (u: any) => ({
+    id: u.id,
+    name: u.name,
+    code: u.code,
+    category: u.category,
+    isActive: u.isActive,
+    isSystem: u.isSystem, measurementType: u.category === 'Weight' ? 'WEIGHT' : u.category === 'Volume' ? 'VOLUME' : 'COUNT',
+});
+
 export class UnitController {
-  /**
-   * Helper to ensure default units exist for a business (disabled - user manages own units).
-   */
-  static async seedDefaultUnits(businessId: string) {
-    // Disabled to allow users full control over their custom units
-    return;
-  }
-
-  /**
-   * Get all units for the authenticated user's active business.
-   */
-  static async getUnits(req: AuthRequest, res: Response) {
-    try {
-      const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
-      if (!businessId) {
-        return res.status(400).json({ error: 'businessId is required' });
-      }
-
-      const units = await prisma.unit.findMany({
-        where: { businessId, isSystem: false },
-        orderBy: [{ category: 'asc' }, { name: 'asc' }],
-      });
-
-      // Calculate usedByProductsCount for each unit
-      const products = await prisma.product.findMany({
-        where: { businessId },
-        select: { id: true, unit: true, unitId: true },
-      });
-
-      const unitsWithUsage = units.map((u) => {
-        const usageCount = products.filter(
-          (p) =>
-            p.unitId === u.id ||
-            p.unit?.toLowerCase() === u.code.toLowerCase() ||
-            p.unit?.toLowerCase() === u.name.toLowerCase()
-        ).length;
-
-        return {
-          ...u,
-          usedByProductsCount: usageCount,
-        };
-      });
-
-      return res.json(unitsWithUsage);
-    } catch (error: any) {
-      console.error('Get units error:', error);
-      return res.status(500).json({ error: 'Failed to fetch units', details: error.message });
-    }
-  }
-
-  /**
-   * Create a new custom unit.
-   */
-  static async createUnit(req: AuthRequest, res: Response) {
-    try {
-      const businessId = req.body.businessId || req.user?.activeBusinessId;
-      if (!businessId) {
-        return res.status(400).json({ error: 'businessId is required' });
-      }
-
-      const { name, code, category, description, isActive, unitCount } = req.body;
-
-      const trimmedName = (name || '').trim();
-      const trimmedCode = (code || '').trim().toLowerCase();
-      const trimmedCategory = (category || 'Quantity').trim();
-
-      if (!trimmedName || !trimmedCode) {
-        return res.status(400).json({ error: 'Unit name and short code are required' });
-      }
-
-      // Check for duplicate name or code within the business
-      const duplicate = await prisma.unit.findFirst({
-        where: {
-          businessId,
-          OR: [
-            { name: { equals: trimmedName, mode: 'insensitive' } },
-            { code: { equals: trimmedCode, mode: 'insensitive' } },
-          ],
-        },
-      });
-
-      if (duplicate) {
-        return res.status(400).json({
-          error: `A unit with the name "${trimmedName}" or code "${trimmedCode}" already exists.`,
+    /**
+     * Optional one-time seed for new businesses. The signup flow no longer
+     * calls this — users start with an empty Units catalogue and add only
+     * the units they actually need. Kept exported so the previous migration
+     * script (if any) can still import it.
+     */
+    static async seedDefaultUnits(businessId: string, db: typeof prisma = prisma) {
+        await db.unit.createMany({
+            data: DEFAULT_UNITS.map((unit) => ({
+                name:unit.name,code:unit.code,
+                businessId,
+                category: unit.measurementType==='WEIGHT'?'Weight':unit.measurementType==='VOLUME'?'Volume':'Quantity',
+                unitCount: null,
+                isSystem: false,
+            })),
+            skipDuplicates: true,
         });
-      }
-
-      const parsedUnitCount = unitCount !== undefined && unitCount !== null && !isNaN(Number(unitCount))
-        ? Number(unitCount)
-        : 1;
-
-      const unit = await prisma.unit.create({
-        data: {
-          businessId,
-          name: trimmedName,
-          code: trimmedCode,
-          category: trimmedCategory,
-          description: description?.trim() || null,
-          unitCount: parsedUnitCount > 0 ? parsedUnitCount : 1,
-          isActive: isActive !== undefined ? Boolean(isActive) : true,
-          isSystem: false,
-        },
-      });
-
-      return res.status(201).json({
-        ...unit,
-        usedByProductsCount: 0,
-      });
-    } catch (error: any) {
-      console.error('Create unit error:', error);
-      return res.status(500).json({ error: 'Failed to create unit', details: error.message });
     }
-  }
 
-  /**
-   * Update an existing unit.
-   */
-  static async updateUnit(req: AuthRequest, res: Response) {
-    try {
-      const { id } = req.params as { id: string };
-      const businessId = req.body.businessId || req.user?.activeBusinessId;
-
-      if (!businessId) {
-        return res.status(400).json({ error: 'businessId is required' });
-      }
-
-      const existing = await prisma.unit.findUnique({ where: { id } });
-      if (!existing || existing.businessId !== businessId) {
-        return res.status(404).json({ error: 'Unit not found' });
-      }
-
-      const { name, code, category, description, isActive, unitCount } = req.body;
-
-      const trimmedName = name ? name.trim() : existing.name;
-      const trimmedCode = code ? code.trim().toLowerCase() : existing.code;
-      const trimmedCategory = category ? category.trim() : existing.category;
-
-      // Duplicate check excluding self
-      if (name || code) {
-        const duplicate = await prisma.unit.findFirst({
-          where: {
-            businessId,
-            id: { not: id },
-            OR: [
-              { name: { equals: trimmedName, mode: 'insensitive' } },
-              { code: { equals: trimmedCode, mode: 'insensitive' } },
-            ],
-          },
-        });
-
-        if (duplicate) {
-          return res.status(400).json({
-            error: `Another unit with name "${trimmedName}" or code "${trimmedCode}" already exists.`,
-          });
-        }
-      }
-
-      const parsedUnitCount = unitCount !== undefined && unitCount !== null && !isNaN(Number(unitCount))
-        ? Number(unitCount)
-        : existing.unitCount;
-
-      const updated = await prisma.unit.update({
-        where: { id },
-        data: {
-          name: trimmedName,
-          code: trimmedCode,
-          category: trimmedCategory,
-          description: description !== undefined ? (description?.trim() || null) : existing.description,
-          unitCount: parsedUnitCount !== null && Number(parsedUnitCount) > 0 ? parsedUnitCount : existing.unitCount,
-          isActive: isActive !== undefined ? Boolean(isActive) : existing.isActive,
-        },
-      });
-
-      const usageCount = await prisma.product.count({
-        where: {
-          businessId,
-          OR: [
-            { unitId: id },
-            { unit: { equals: updated.code, mode: 'insensitive' } },
-            { unit: { equals: updated.name, mode: 'insensitive' } },
-          ],
-        },
-      });
-
-      return res.json({
-        ...updated,
-        usedByProductsCount: usageCount,
-      });
-    } catch (error: any) {
-      console.error('Update unit error:', error);
-      return res.status(500).json({ error: 'Failed to update unit', details: error.message });
+    static async getUnits(req: AuthRequest, res: Response) {
+        try {
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) return res.status(400).json({ error: 'No active business selected' });
+            // No auto-seeding. The Units page starts empty so users can
+            // intentionally build the catalogue they want.
+            const units = await prisma.unit.findMany({ where: { businessId }, orderBy: { name: 'asc' } });
+            return res.json(units.map(publicUnit));
+        } catch { return res.status(500).json({ error: 'Failed to load units' }); }
     }
-  }
 
-  /**
-   * Toggle unit active / inactive state.
-   */
-  static async toggleActive(req: AuthRequest, res: Response) {
-    try {
-      const { id } = req.params as { id: string };
-      const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
-
-      const existing = await prisma.unit.findUnique({ where: { id } });
-      if (!existing || (businessId && existing.businessId !== businessId)) {
-        return res.status(404).json({ error: 'Unit not found' });
-      }
-
-      const updated = await prisma.unit.update({
-        where: { id },
-        data: { isActive: !existing.isActive },
-      });
-
-      return res.json(updated);
-    } catch (error: any) {
-      console.error('Toggle active error:', error);
-      return res.status(500).json({ error: 'Failed to toggle unit status' });
+    static async save(req: AuthRequest, res: Response, creating: boolean) {
+        try {
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) return res.status(400).json({ error: 'No active business selected' });
+            const id = String(req.params.id || '');
+            const existing = creating ? null : await prisma.unit.findFirst({ where: { id, businessId } });
+            if (!creating && !existing) return res.status(404).json({ error: 'Unit not found' });
+            const name = String(req.body.name || '').trim();
+            const code = String(req.body.code || '').trim();
+            if (!name || !code) return res.status(400).json({ error: 'Name and short code are required' });
+            const duplicate = await prisma.unit.findFirst({
+                where: {
+                    businessId,
+                    ...(creating ? {} : { id: { not: id } }),
+                    OR: [
+                        { name: { equals: name, mode: 'insensitive' } },
+                        { code: { equals: code, mode: 'insensitive' } },
+                    ],
+                },
+            });
+            if (duplicate) return res.status(400).json({ error: 'That name or code is already used' });
+            const measurementType=req.body.measurementType;
+            if(!['COUNT','WEIGHT','VOLUME'].includes(measurementType))return res.status(400).json({error:'Select Count, Weight or Volume'});
+            const category=measurementType==='WEIGHT'?'Weight':measurementType==='VOLUME'?'Volume':'Quantity';
+            const data = { name, code, category };
+            const unit = creating
+                ? await prisma.unit.create({ data: { ...data, businessId, unitCount: null } })
+                : await prisma.unit.update({ where: { id }, data });
+            return res.status(creating ? 201 : 200).json(publicUnit(unit));
+        } catch { return res.status(400).json({ error: 'Could not save unit' }); }
     }
-  }
 
-  /**
-   * Delete a unit. Blocks destructive delete if used by products.
-   */
-  static async deleteUnit(req: AuthRequest, res: Response) {
-    try {
-      const { id } = req.params as { id: string };
-      const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
-
-      const existing = await prisma.unit.findUnique({ where: { id } });
-      if (!existing || (businessId && existing.businessId !== businessId)) {
-        return res.status(404).json({ error: 'Unit not found' });
-      }
-
-      // Check if unit is in use by products
-      const usageCount = await prisma.product.count({
-        where: {
-          businessId: existing.businessId || undefined,
-          OR: [
-            { unitId: id },
-            { unit: { equals: existing.code, mode: 'insensitive' } },
-            { unit: { equals: existing.name, mode: 'insensitive' } },
-          ],
-        },
-      });
-
-      if (usageCount > 0) {
-        return res.status(400).json({
-          error: `This unit is currently used by ${usageCount} product${usageCount > 1 ? 's' : ''}.`,
-          message: 'Destructive deletion is prevented to preserve historical inventory and sales records. Please deactivate the unit instead.',
-          usedByProductsCount: usageCount,
-          canDeactivate: true,
-        });
-      }
-
-      await prisma.unit.delete({ where: { id } });
-      return res.status(200).json({ message: 'Unit deleted successfully' });
-    } catch (error: any) {
-      console.error('Delete unit error:', error);
-      return res.status(500).json({ error: 'Failed to delete unit', details: error.message });
+    static createUnit(req: AuthRequest, res: Response) { return UnitController.save(req, res, true); }
+    static updateUnit(req: AuthRequest, res: Response) { return UnitController.save(req, res, false); }
+    static async toggleActive(req: AuthRequest, res: Response) {
+        const businessId = req.user?.activeBusinessId;
+        if (!businessId) return res.status(400).json({ error: 'No active business selected' });
+        const unit = await prisma.unit.findFirst({ where: { id: String(req.params.id), businessId } });
+        if (!unit) return res.status(404).json({ error: 'Unit not found' });
+        return res.json(publicUnit(await prisma.unit.update({ where: { id: unit.id }, data: { isActive: !unit.isActive } })));
     }
+    static async deleteUnit(req: AuthRequest, res: Response) {
+    const businessId = req.user?.activeBusinessId;
+    if (!businessId) return res.status(400).json({ error: 'No active business selected' });
+    const unit = await prisma.unit.findFirst({ where: { id: String(req.params.id), businessId } });
+    if (!unit) return res.status(404).json({ error: 'Unit not found' });
+    const used = await prisma.product.count({ where: { businessId, OR: [{ unitId: unit.id }, { units: { some: { OR: [{ abbreviation: { equals: unit.code, mode: 'insensitive' } }, { name: { equals: unit.name, mode: 'insensitive' } }] } } }] } });
+    if (used) return res.status(400).json({ error: 'This unit is used by products. Deactivate it instead.' });
+    await prisma.unit.delete({ where: { id: unit.id } });
+    return res.json({ ok: true });
   }
 }

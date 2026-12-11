@@ -1,3 +1,5 @@
+import {resolveProductUnit,quantityToBase,toBaseQuantity,configuredPrice} from '@najax/shared/unit-policy';
+import {assertBranch,assertProductBranch} from '../services/unitScope';
 // HeldCart controller — spec §23, §24.
 //
 // A held cart captures the cashier's current sale (items, units,
@@ -10,6 +12,7 @@ import { Response } from 'express';
 import Decimal from 'decimal.js';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
+import { addBaseQty, loadProductsForConversion, resolveSaleUnit } from '../services/unitConversion';
 
 export class HeldCartController {
     static async list(req: AuthRequest, res: Response) {
@@ -24,8 +27,9 @@ export class HeldCartController {
             const carts = await prisma.heldCart.findMany({
                 where: {
                     businessId: user.activeBusinessId,
+                    ...(!['OWNER','MANAGER','PLATFORM_ADMIN'].includes(req.user.role) ? {branchId:req.user.memberBranchId||'__none__'} : {}),
                     // Filter by branch via query if supplied.
-                    ...(req.query.branchId
+                    ...(['OWNER','MANAGER','PLATFORM_ADMIN'].includes(req.user.role) && req.query.branchId
                         ? { branchId: String(req.query.branchId) }
                         : {}),
                 },
@@ -73,11 +77,13 @@ export class HeldCartController {
                 return res.status(400).json({ error: 'items array is required' });
             }
 
-            const total = body.items.reduce(
-                (acc, i) => acc.plus(new Decimal(i.unitPrice).mul(i.quantity)),
-                new Decimal(0),
-            );
-
+            await assertBranch(prisma,req.user,body.branchId!);
+            if(body.customerId && !await prisma.customer.findFirst({where:{id:body.customerId,businessId:user.activeBusinessId}})) throw Error('Customer does not belong to this business');
+            const productMap=await loadProductsForConversion(body.items.map(i=>i.productId));
+            const itemsWithBaseQty=body.items.map(i=>{const p=productMap.get(i.productId);assertProductBranch(p,user.activeBusinessId!,body.branchId!);const u=resolveSaleUnit(p,i.productUnitId||i.unitName);const baseQty=toBaseQuantity(p,u,i.quantity);if(!configuredPrice(u).eq(i.unitPrice))throw Error('Unit price changed; refresh the product');return {item:{...i,// A loose amount has no saved unit to point at: the column is a
+                // foreign key to ProductUnit, so it stays empty for those.
+                productUnitId:u.isLoose?null:u.id,unitName:u.name,productName:p.name},baseQty,unitMultiplier:u.baseUnitQty,quantityKind:u.quantityKind,baseUnitName:p.units.find((b:any)=>b.isBaseUnit).abbreviation};});
+            const total=itemsWithBaseQty.reduce((sum,i)=>sum.plus(new Decimal(i.item.unitPrice).times(i.item.quantity)),new Decimal(0)).toDecimalPlaces(2);
             const cart = await prisma.heldCart.create({
                 data: {
                     businessId: user.activeBusinessId,
@@ -88,13 +94,15 @@ export class HeldCartController {
                     note: body.note,
                     totalAmount: total,
                     items: {
-                        create: body.items.map((i) => ({
+                        create: itemsWithBaseQty.map(({ item: i, baseQty, unitMultiplier, quantityKind, baseUnitName }) => ({
                             productId: i.productId,
                             productUnitId: i.productUnitId ?? null,
                             quantity: new Decimal(i.quantity),
                             unitPrice: new Decimal(i.unitPrice),
-                            unitName: i.unitName,
+                            unitName: i.unitName, quantityKind, baseUnitName,
                             productName: i.productName,
+                            baseQty: new Decimal(baseQty),
+                            unitMultiplier: new Decimal(unitMultiplier),
                         })),
                     },
                 },
@@ -119,6 +127,7 @@ export class HeldCartController {
                     include: { items: true, customer: true, branch: true },
                 });
                 if (!cart) return res.status(404).json({ error: 'Held cart not found' });
+                await assertBranch(prisma,req.user,cart.branchId!);
                 return res.json(cart);
             } catch (error) {
                 console.error('Get held cart error:', error);
@@ -139,6 +148,7 @@ export class HeldCartController {
                 where: { id, businessId: user.activeBusinessId },
             });
             if (!cart) return res.status(404).json({ error: 'Not found' });
+            await assertBranch(prisma,req.user,cart.branchId!);
             await prisma.heldCart.delete({ where: { id } });
             return res.json({ ok: true });
         } catch (error) {

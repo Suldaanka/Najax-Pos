@@ -1,3 +1,6 @@
+import {resolveProductUnit,validateQuantity} from '@najax/shared/unit-policy';
+import {assertBranch} from '../services/unitScope';
+import { createTransfer, completeTransfer } from '../services/productTransfer';
 import { Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
@@ -83,150 +86,12 @@ export class BranchController {
 
     static async transferStock(req: AuthRequest, res: Response) {
         try {
-            const { productId, fromBranchId, toBranchId, quantity, note } = req.body;
-            const user = await prisma.user.findUnique({
-                where: { id: req.user.id }
-            });
-
-            if (!user?.activeBusinessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
-
-            const qty = new Decimal(quantity);
-
-            // Reuse the bulk pre-fetch + auto-clone + balanced
-            // transactions pattern from StockTransferController so the
-            // old `/api/branches/transfer` endpoint used by the
-            // products page behaves identically to the dedicated
-            // stock-transfers flow (Phase 2 — products are
-            // branch-scoped; transfer auto-clones the destination).
-            const result = await prisma.$transaction(async (tx) => {
-                const [sourceProduct, sourceInventory, targetClone] = await Promise.all([
-                    tx.product.findUnique({ where: { id: productId } }),
-                    tx.inventoryLevel.findUnique({
-                        where: {
-                            productId_branchId: { productId, branchId: fromBranchId },
-                        },
-                    }),
-                    tx.product.findFirst({
-                        where: {
-                            businessId: user.activeBusinessId!,
-                            branchId: toBranchId,
-                            sourceProductId: productId,
-                        },
-                    }),
-                ]);
-                if (!sourceProduct) throw new Error('Source product not found');
-                if (
-                    !sourceInventory ||
-                    new Decimal(sourceInventory.stockQuantity).lt(qty)
-                ) {
-                    throw new Error('Insufficient stock in source branch');
-                }
-
-                // Auto-clone the destination product if missing.
-                let targetProductId: string;
-                if (targetClone) {
-                    targetProductId = targetClone.id;
-                } else {
-                    const clone = await tx.product.create({
-                        data: {
-                            businessId: user.activeBusinessId!,
-                            branchId: toBranchId,
-                            sourceBranchId: fromBranchId,
-                            sourceProductId: sourceProduct.id,
-                            name: sourceProduct.name,
-                            categoryId: sourceProduct.categoryId,
-                            brandId: sourceProduct.brandId,
-                            description: sourceProduct.description,
-                            piecesPerCarton: sourceProduct.piecesPerCarton,
-                            piecesPerBag: sourceProduct.piecesPerBag,
-                            costPrice: sourceProduct.costPrice,
-                            sellingPrice: sourceProduct.sellingPrice,
-                            wholesalePrice: sourceProduct.wholesalePrice,
-                            minWholesaleQty: sourceProduct.minWholesaleQty,
-                            lowStockThreshold: sourceProduct.lowStockThreshold,
-                            unit: sourceProduct.unit,
-                            barcode: null,
-                            stockQuantity: new Prisma.Decimal(0),
-                        },
-                    });
-                    targetProductId = clone.id;
-                }
-
-                // Decrement source inventory + product.stockQuantity
-                // + log it.
-                const newSourceStock = sourceInventory.stockQuantity.minus(qty);
-                await Promise.all([
-                    tx.inventoryLevel.update({
-                        where: { id: sourceInventory.id },
-                        data: { stockQuantity: newSourceStock },
-                    }),
-                    tx.product.update({
-                        where: { id: productId },
-                        data: { stockQuantity: newSourceStock },
-                    }),
-                ]);
-                await tx.stockLog.create({
-                    data: {
-                        businessId: user.activeBusinessId!,
-                        branchId: fromBranchId,
-                        productId,
-                        type: 'TRANSFER',
-                        quantity: new Prisma.Decimal(qty.negated().toString()),
-                        oldStock: sourceInventory.stockQuantity,
-                        newStock: newSourceStock,
-                        note: `Transfer out to branch ${toBranchId}. ${note ?? ''}`,
-                    },
-                });
-
-                // Increment destination inventory + product.stockQuantity
-                // + log it.
-                const dest = await tx.inventoryLevel.upsert({
-                    where: {
-                        productId_branchId: {
-                            productId: targetProductId,
-                            branchId: toBranchId,
-                        },
-                    },
-                    create: {
-                        productId: targetProductId,
-                        branchId: toBranchId,
-                        stockQuantity: qty,
-                    },
-                    update: { stockQuantity: { increment: qty } },
-                });
-                await tx.product.update({
-                    where: { id: targetProductId },
-                    data: { stockQuantity: dest.stockQuantity },
-                });
-                await tx.stockLog.create({
-                    data: {
-                        businessId: user.activeBusinessId!,
-                        branchId: toBranchId,
-                        productId: targetProductId,
-                        type: 'TRANSFER',
-                        quantity: qty,
-                        oldStock: dest.stockQuantity.minus(qty),
-                        newStock: dest.stockQuantity,
-                        note: `Transfer in from branch ${fromBranchId}. ${note ?? ''}`,
-                    },
-                });
-
-                return {
-                    fromBranchId,
-                    toBranchId,
-                    quantity: qty.toString(),
-                    targetProductId,
-                    autoCloned: !targetClone,
-                };
-            }, { timeout: 30_000, maxWait: 5_000 });
-
-            return res.json(result);
-        } catch (error: any) {
-            console.error('Transfer stock error:', error);
-            return res.status(400).json({ error: error.message || 'Failed to transfer stock' });
-        }
+            const transfer = await prisma.$transaction(async tx => {
+                const draft = await createTransfer(tx, req.user, { ...req.body, items: [{ productId: req.body.productId, quantity: req.body.quantity, productUnitId: req.body.productUnitId, unitName: req.body.unitName }] });
+                return completeTransfer(tx, req.user, draft.id);
+            }, { timeout: 30000, maxWait: 10000 });
+            return res.json(transfer);
+        } catch (error: any) { return res.status(400).json({ error: error.message }); }
     }
 
     static async setMainBranch(req: AuthRequest, res: Response) {
@@ -345,8 +210,11 @@ export class BranchController {
             // Done inside a single transaction so partial imports don't
             // leave half-cloned catalogs.
             const cloned = await prisma.$transaction(async (tx) => {
+                await assertBranch(tx,req.user,branchId);
                 const out: typeof accepted = [];
                 for (const { source, openingStock } of accepted) {
+                    const current = await tx.product.findUniqueOrThrow({where:{id:source.id},include:{units:true}});
+                    validateQuantity(openingStock,resolveProductUnit(current),{allowZero:true});
                     const newProduct = await tx.product.create({
                         data: {
                             businessId: user.activeBusinessId!,
@@ -365,7 +233,12 @@ export class BranchController {
                             wholesalePrice: source.wholesalePrice,
                             minWholesaleQty: source.minWholesaleQty,
                             lowStockThreshold: source.lowStockThreshold,
-                            unit: source.unit,
+                            measurementKind: source.measurementKind,
+                            baseUnit: source.baseUnit,
+                            purchaseUnitName: source.purchaseUnitName,
+                            purchaseUnitQuantity: source.purchaseUnitQuantity,
+                            unitId: source.unitId,
+                            units:{create:current.units.map(({id,productId,...u})=>({...u,barcode:null}))},
                             stockQuantity: new Prisma.Decimal(openingStock),
                         },
                     });

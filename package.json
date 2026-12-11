@@ -4,10 +4,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "tsx --test src/services/financialLedger.test.ts src/services/financialPosting.test.ts src/services/checkout.test.ts",
     "dev": "nodemon --exec tsx src/server.ts",
-    "build": "npx prisma generate && tsc",
-    "start": "npx prisma generate && npx prisma migrate deploy && node dist/server.js"
+    "build": "tsc",
+    "db:generate": "prisma generate",
+    "start": "npx prisma migrate deploy && node dist/server.js"
   },
   "keywords": [],
   "author": "",
@@ -15,7 +16,8 @@
   "type": "commonjs",
   "dependencies": {
     "@better-auth/expo": "^1.5.1",
-    "@prisma/client": "6.4.1",
+    "@najax/shared": "file:../Najax Project/packages/shared",
+    "@prisma/client": "^6.19.3",
     "@types/bcrypt": "^6.0.0",
     "@types/nodemailer": "^7.0.9",
     "axios": "^1.13.6",
@@ -29,9 +31,9 @@
     "google-auth-library": "^10.6.1",
     "helmet": "^8.1.0",
     "imagekit": "^6.0.0",
-    "nodemailer": "^8.0.1",
+    "nodemailer": "^10.5.0",
     "pg": "^8.18.0",
-    "prisma": "6.4.1",
+    "prisma": "^6.4.1",
     "resend": "^6.26.0",
     "zod": "^4.3.6"
   },
@@ -42,7 +44,7 @@
     "@types/pg": "^8.16.0",
     "nodemon": "^3.1.11",
     "ts-node": "^10.9.2",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   },
   "nodemonConfig": {

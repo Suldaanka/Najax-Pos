@@ -5,23 +5,38 @@ import { AuditService } from '../services/auditService';
 import Decimal from 'decimal.js';
 import { AuditAction, Prisma } from '@prisma/client';
 import { SubscriptionService } from '../services/subscriptionService';
+import { applyStockMovement } from '../services/stockMovement';
+import { syncProductUnits, validateProductUnits, ProductUnitError } from '../services/productUnits';
+import { assertBranch, assertProductBranch } from '../services/unitScope';
+import { validateQuantity, quantityToBase, resolveProductUnit } from '@najax/shared/unit-policy';
+import { measurementKind, baseUnitForKind, baseUnitConfig } from '@najax/shared/measurement';
+import { withProductImageAlias } from '../helpers/productImage';
 
-const withProductImageAlias = <T extends Record<string, any>>(product: T): T => {
-    if (!product) return product;
-    const imageFromImages = Array.isArray((product as any).images) && (product as any).images.length > 0
-        ? (product as any).images[0]?.url ?? null
-        : null;
-    const image = (product as any).image ?? (product as any).imageUrl ?? imageFromImages ?? null;
-    return {
-        ...product,
-        image,
-        imageUrl: (product as any).imageUrl ?? image ?? null,
-    } as T;
-};
+// The catalogue entry for the base unit of a measurement kind, created on
+// demand so the Units page lists the units products actually use.
+async function ensureBaseUnit(businessId: string, kind: 'COUNT' | 'WEIGHT' | 'VOLUME') {
+    const baseCode = baseUnitForKind(kind);
+    const existing = await prisma.unit.findFirst({ where: { businessId, code: { equals: baseCode, mode: 'insensitive' } } });
+    if (existing) return existing;
+    const canonical = baseUnitConfig(kind);
+    try {
+        return await prisma.unit.create({
+            data: {
+                businessId,
+                name: canonical.label,
+                code: canonical.code,
+                category: kind === 'WEIGHT' ? 'Weight' : kind === 'VOLUME' ? 'Volume' : 'Quantity',
+                isActive: true,
+            },
+        });
+    } catch {
+        return prisma.unit.findFirst({ where: { businessId, code: { equals: baseCode, mode: 'insensitive' } } });
+    }
+}
 
 export const getProducts = async (req: AuthRequest, res: Response) => {
     try {
-        const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+        const businessId = req.user?.activeBusinessId;
         // Phase 2 — products are branch-scoped. By default we return
         // products owned by the user's active branch (via session-stored
         // branchId, fallback to Main Branch). Owners can override by
@@ -43,6 +58,12 @@ export const getProducts = async (req: AuthRequest, res: Response) => {
                 select: { id: true },
             });
             branchId = mainBranch?.id;
+        }
+
+        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+        const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
+        if (!isBusinessAdmin && (scopeAll || (memberBranchId && branchId !== memberBranchId))) {
+            return res.status(403).json({ error: 'You can only view products for your assigned branch' });
         }
 
         const products = await prisma.product.findMany({
@@ -90,9 +111,9 @@ export const getSharedCatalog = async (req: AuthRequest, res: Response) => {
         const businessId = req.user?.activeBusinessId;
         if (!businessId) return res.status(400).json({ error: 'No active business selected' });
         const products = await prisma.product.findMany({
-            where: { businessId: { not: businessId } },
+            where: { businessId },
             select: {
-                id: true, name: true, description: true, unit: true, piecesPerCarton: true,
+                id: true, name: true, description: true, measurementKind: true, baseUnit: true, piecesPerCarton: true,
                 piecesPerBag: true, costPrice: true, sellingPrice: true, wholesalePrice: true,
                 minWholesaleQty: true, imageUrl: true, sourceProductId: true,
                 units: true,
@@ -122,13 +143,15 @@ export const importSharedProduct = async (req: AuthRequest, res: Response) => {
             where: { id: sourceProductId },
             include: { units: true, images: true },
         });
-        if (!source || source.businessId === businessId) {
+        if (!source || source.businessId !== businessId) {
             return res.status(404).json({ error: 'Shared product not found' });
         }
+        await assertBranch(prisma,req.user,branchId);
+        validateQuantity(openingStock,resolveProductUnit(source),{allowZero:true});
         const branch = await prisma.branch.findFirst({ where: { id: branchId, businessId } });
         if (!branch) return res.status(404).json({ error: 'Target branch not found' });
         const existingImport = await prisma.product.findFirst({
-            where: { businessId, sourceProductId },
+            where: { businessId, branchId, sourceProductId },
             select: { id: true, name: true },
         });
         if (existingImport) {
@@ -143,7 +166,10 @@ export const importSharedProduct = async (req: AuthRequest, res: Response) => {
                     piecesPerCarton: source.piecesPerCarton, piecesPerBag: source.piecesPerBag,
                     costPrice: source.costPrice, sellingPrice: source.sellingPrice,
                     wholesalePrice: source.wholesalePrice, minWholesaleQty: source.minWholesaleQty,
-                    lowStockThreshold: source.lowStockThreshold, unit: source.unit,
+                    lowStockThreshold: source.lowStockThreshold,
+                    measurementKind: source.measurementKind, baseUnit: source.baseUnit,
+                    purchaseUnitName: source.purchaseUnitName, purchaseUnitQuantity: source.purchaseUnitQuantity,
+                    unitId: source.unitId,
                     stockQuantity: new Prisma.Decimal(openingStock),
                     imageUrl: source.imageUrl,
                 },
@@ -160,7 +186,7 @@ export const importSharedProduct = async (req: AuthRequest, res: Response) => {
                 await tx.productUnit.createMany({
                     data: source.units.map((unit) => ({
                         productId: product.id, name: unit.name, abbreviation: unit.abbreviation,
-                        baseUnitQty: unit.baseUnitQty, sellingPrice: unit.sellingPrice,
+                        baseUnitQty: unit.baseUnitQty, sellingPrice: unit.sellingPrice, costPrice:unit.costPrice, quantityKind:unit.quantityKind, priceMode:unit.priceMode, conversionQuantity:unit.conversionQuantity, conversionUnitCode:unit.conversionUnitCode, unitCode:unit.unitCode,
                         isBaseUnit: unit.isBaseUnit, barcode: null,
                     })),
                 });
@@ -199,11 +225,22 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
             lowStockThreshold,
             branchId: requestedBranchId,
         } = req.body;
-        const businessId = req.body.businessId || req.user?.activeBusinessId;
+        const businessId = req.user?.activeBusinessId;
 
         if (!businessId || !name || costPrice === undefined || sellingPrice === undefined) {
             return res.status(400).json({ error: 'Missing required fields' });
         }
+
+        // The measurement kind of a product decides the base unit it is
+        // measured in: pieces, grams or millilitres.
+        const kind = measurementKind(req.body.measurementKind || req.body.baseQuantityKind);
+        const baseCode = baseUnitForKind(kind);
+        if (unit && String(unit).toLowerCase() !== baseCode.toLowerCase()) {
+            return res.status(400).json({ error: `A ${kind.toLowerCase()} product is measured in ${baseCode}. Reload the product form and save it again.` });
+        }
+        let selectedUnit = await ensureBaseUnit(businessId, kind);
+
+        validateProductUnits(units, baseCode);
 
         // Enforce subscription product limit
         const subCheck = await SubscriptionService.canCreateProduct(businessId);
@@ -220,11 +257,19 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
             });
             branchId = mainBranch?.id;
         }
+        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+        const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
+        if (!isBusinessAdmin && memberBranchId && branchId !== memberBranchId) {
+            return res.status(403).json({ error: 'You can only create products for your assigned branch' });
+        }
         if (!branchId) {
             return res
                 .status(400)
                 .json({ error: 'No branch available — create a branch first' });
         }
+
+        if (!await prisma.branch.findFirst({ where: { id: branchId, businessId } })) return res.status(403).json({ error: 'Branch does not belong to this business' });
+        validateQuantity(stockQuantity || 0, { name: baseUnitConfig(kind).label, quantityKind: kind }, { allowZero: true });
 
         // Resolve brand if brandName was passed
         let resolvedBrandId = brandId || null;
@@ -252,8 +297,11 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
                     name,
                     categoryId: categoryId || null,
                     brandId: resolvedBrandId,
-                    costPrice,
-                    sellingPrice,
+                    // Prices are kept to six decimal places — the most the
+                    // books hold. A price that arrived with more (a quarter
+                    // spread over ninety-six pieces) is rounded here.
+                    costPrice: new Decimal(String(costPrice)).toDecimalPlaces(6).toString(),
+                    sellingPrice: new Decimal(String(sellingPrice)).toDecimalPlaces(6).toString(),
                     wholesalePrice: wholesalePrice || null,
                     minWholesaleQty: minWholesaleQty || 0,
                     stockQuantity: stockQuantity || 0,
@@ -262,8 +310,11 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
                     description,
                     piecesPerCarton: piecesPerCarton ? Number(piecesPerCarton) : null,
                     piecesPerBag: piecesPerBag ? Number(piecesPerBag) : null,
-                    unit: unit || 'pcs',
-                    unitId: unitId || null,
+                    measurementKind: kind,
+                    baseUnit: baseCode,
+                    purchaseUnitName: req.body.purchaseUnitName || null,
+                    purchaseUnitQuantity: req.body.purchaseUnitQuantity ?? null,
+                    unitId: selectedUnit?.id || null,
                     imageUrl: primaryImage,
                 },
             });
@@ -288,93 +339,10 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
                 });
             }
 
-            // 1. Ensure Base Unit exists
-            const baseUnitName = unit || 'Piece';
-            const baseUnitCode = unit || 'pcs';
-            await tx.productUnit.upsert({
-                where: { productId_name: { productId: newProduct.id, name: baseUnitName } },
-                update: {
-                    abbreviation: baseUnitCode,
-                    baseUnitQty: 1,
-                    sellingPrice: Number(sellingPrice),
-                    isBaseUnit: true,
-                },
-                create: {
-                    productId: newProduct.id,
-                    name: baseUnitName,
-                    abbreviation: baseUnitCode,
-                    baseUnitQty: 1,
-                    sellingPrice: Number(sellingPrice),
-                    isBaseUnit: true,
-                },
-            });
+            await syncProductUnits(tx, newProduct, units, selectedUnit?.name, barcodeCarton, kind);
 
-            // 2. If piecesPerCarton configured, create/update carton ProductUnit for unit conversions
-            if (piecesPerCarton && Number(piecesPerCarton) > 1) {
-                await tx.productUnit.upsert({
-                    where: { productId_name: { productId: newProduct.id, name: 'Carton' } },
-                    update: {
-                        abbreviation: 'ctn',
-                        baseUnitQty: Number(piecesPerCarton),
-                        barcode: barcodeCarton || null,
-                        isBaseUnit: false,
-                    },
-                    create: {
-                        productId: newProduct.id,
-                        name: 'Carton',
-                        abbreviation: 'ctn',
-                        baseUnitQty: Number(piecesPerCarton),
-                        barcode: barcodeCarton || null,
-                        isBaseUnit: false,
-                    },
-                });
-            }
-
-            // 3. If piecesPerBag configured, create/update bag ProductUnit
-            if (piecesPerBag && Number(piecesPerBag) > 1) {
-                await tx.productUnit.upsert({
-                    where: { productId_name: { productId: newProduct.id, name: 'Bag' } },
-                    update: {
-                        abbreviation: 'bag',
-                        baseUnitQty: Number(piecesPerBag),
-                        isBaseUnit: false,
-                    },
-                    create: {
-                        productId: newProduct.id,
-                        name: 'Bag',
-                        abbreviation: 'bag',
-                        baseUnitQty: Number(piecesPerBag),
-                        isBaseUnit: false,
-                    },
-                });
-            }
-
-            // 4. Custom units
-            if (Array.isArray(units)) {
-                for (const productUnit of units) {
-                    if (!productUnit?.name || Number(productUnit.baseUnitQty) <= 0) continue;
-                    await tx.productUnit.upsert({
-                        where: { productId_name: { productId: newProduct.id, name: productUnit.name } },
-                        update: {
-                            abbreviation: productUnit.abbreviation || null,
-                            baseUnitQty: Number(productUnit.baseUnitQty),
-                            sellingPrice: productUnit.sellingPrice == null ? null : Number(productUnit.sellingPrice),
-                            isBaseUnit: Boolean(productUnit.isBaseUnit),
-                        },
-                        create: {
-                            productId: newProduct.id,
-                            name: productUnit.name,
-                            abbreviation: productUnit.abbreviation || null,
-                            baseUnitQty: Number(productUnit.baseUnitQty),
-                            sellingPrice: productUnit.sellingPrice == null ? null : Number(productUnit.sellingPrice),
-                            isBaseUnit: Boolean(productUnit.isBaseUnit),
-                        },
-                    });
-                }
-            }
-
-            return newProduct;
-        });
+            return tx.product.findUniqueOrThrow({ where: { id: newProduct.id }, include: { units: true } });
+        }, { timeout: 30000, maxWait: 10000 });
 
         await AuditService.logAction(
             businessId,
@@ -387,6 +355,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
 
         res.status(201).json(withProductImageAlias(product));
     } catch (error: any) {
+        if (error instanceof ProductUnitError) return res.status(400).json({ error: error.message });
         console.error('Create product error:', error);
         res.status(500).json({ error: 'Internal server error', details: error.message });
     }
@@ -413,7 +382,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
             lowStockThreshold,
             units,
         } = req.body;
-        const businessId = req.body.businessId || req.user?.activeBusinessId;
+        const businessId = req.user?.activeBusinessId;
 
         if (!businessId) {
             return res.status(400).json({ error: 'businessId is required' });
@@ -427,110 +396,65 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
             return res.status(403).json({ error: 'Forbidden: Access denied to this product' });
         }
 
-        const product = await prisma.product.update({
-            where: { id },
+        let selectedUnit: Awaited<ReturnType<typeof ensureBaseUnit>> = null;
+        const isAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
+        if (!isAdmin && existingProduct.branchId !== req.user?.memberBranchId) return res.status(403).json({ error: 'Product belongs to another branch' });
+        const reviewed = existingProduct.unitConfigIssue && req.body.confirmUnitReview === true && isAdmin && Array.isArray(units) && stockQuantity !== undefined;
+        if (existingProduct.unitConfigIssue && !reviewed) return res.status(400).json({ error: 'Review all units and physical stock, then explicitly confirm the unit correction.' });
+        // The measurement kind of a product decides the base unit it is
+        // measured in. It cannot change once stock has been recorded.
+        const kind = measurementKind(req.body.measurementKind || req.body.baseQuantityKind || existingProduct.measurementKind);
+        const baseCode = baseUnitForKind(kind);
+        if (unit && String(unit).toLowerCase() !== baseCode.toLowerCase()) {
+            return res.status(400).json({ error: `A ${kind.toLowerCase()} product is measured in ${baseCode}. Reload the product form and save it again.` });
+        }
+        selectedUnit = await ensureBaseUnit(businessId, kind);
+        validateProductUnits(units, baseCode);
+        const kindChanged = kind !== measurementKind(existingProduct.measurementKind) || (existingProduct.baseUnit && existingProduct.baseUnit !== baseCode);
+        if (kindChanged && !reviewed) {
+            const movements = await prisma.stockLog.count({ where: { productId: id } });
+            if (Number(existingProduct.stockQuantity) !== 0 || movements > 0) return res.status(400).json({ error: 'The measurement kind cannot change after stock has been recorded. Create a new product for a different measurement.' });
+        }
+        if (stockQuantity !== undefined && (!Number.isFinite(Number(stockQuantity)) || Number(stockQuantity) < 0)) return res.status(400).json({ error: 'Stock must be zero or positive' });
+        const product = await prisma.$transaction(async tx => {
+            await tx.$queryRaw`SELECT id FROM "Product" WHERE id = ${id} FOR UPDATE`;
+            const updated = await tx.product.update({
+                where: { id },
             data: {
                 name,
                 categoryId: categoryId || null,
                 brandId: brandId || null,
-                costPrice,
-                sellingPrice,
+                // Prices are kept to six decimal places — the most the books
+                // hold. A price that arrived with more is rounded here.
+                costPrice: new Decimal(String(costPrice)).toDecimalPlaces(6).toString(),
+                sellingPrice: new Decimal(String(sellingPrice)).toDecimalPlaces(6).toString(),
                 wholesalePrice: wholesalePrice !== undefined ? wholesalePrice : existingProduct.wholesalePrice,
                 lowStockThreshold: lowStockThreshold !== undefined ? Number(lowStockThreshold) : existingProduct.lowStockThreshold,
-                stockQuantity,
+
                 barcode: barcode || null,
                 description,
                 piecesPerCarton: piecesPerCarton ? Number(piecesPerCarton) : null,
                 piecesPerBag: piecesPerBag ? Number(piecesPerBag) : null,
-                unit,
-                unitId: unitId !== undefined ? unitId : existingProduct.unitId,
+                measurementKind: kind,
+                baseUnit: baseCode,
+                purchaseUnitName: req.body.purchaseUnitName !== undefined ? req.body.purchaseUnitName || null : existingProduct.purchaseUnitName,
+                purchaseUnitQuantity: req.body.purchaseUnitQuantity !== undefined ? req.body.purchaseUnitQuantity ?? null : existingProduct.purchaseUnitQuantity,
+                unitConfigIssue: reviewed ? null : existingProduct.unitConfigIssue,
+                unitId: selectedUnit?.id || null,
                 imageUrl: imageUrl !== undefined ? imageUrl : existingProduct.imageUrl,
             },
-        });
-        // 1. Ensure Base Unit exists/updated
-        const effectiveUnitName = unit !== undefined ? unit : existingProduct.unit || 'Piece';
-        const effectivePrice = sellingPrice !== undefined ? Number(sellingPrice) : Number(existingProduct.sellingPrice);
-        await prisma.productUnit.upsert({
-            where: { productId_name: { productId: id, name: effectiveUnitName } },
-            update: {
-                abbreviation: effectiveUnitName,
-                baseUnitQty: 1,
-                sellingPrice: effectivePrice,
-                isBaseUnit: true,
-            },
-            create: {
-                productId: id,
-                name: effectiveUnitName,
-                abbreviation: effectiveUnitName,
-                baseUnitQty: 1,
-                sellingPrice: effectivePrice,
-                isBaseUnit: true,
-            },
-        });
-
-        // 2. Carton Unit
-        const effectivePPC = piecesPerCarton !== undefined ? Number(piecesPerCarton) : existingProduct.piecesPerCarton;
-        if (effectivePPC && Number(effectivePPC) > 1) {
-            await prisma.productUnit.upsert({
-                where: { productId_name: { productId: id, name: 'Carton' } },
-                update: {
-                    abbreviation: 'ctn',
-                    baseUnitQty: Number(effectivePPC),
-                    isBaseUnit: false,
-                },
-                create: {
-                    productId: id,
-                    name: 'Carton',
-                    abbreviation: 'ctn',
-                    baseUnitQty: Number(effectivePPC),
-                    isBaseUnit: false,
-                },
             });
-        }
 
-        // 3. Bag Unit
-        const effectivePPB = piecesPerBag !== undefined ? Number(piecesPerBag) : existingProduct.piecesPerBag;
-        if (effectivePPB && Number(effectivePPB) > 1) {
-            await prisma.productUnit.upsert({
-                where: { productId_name: { productId: id, name: 'Bag' } },
-                update: {
-                    abbreviation: 'bag',
-                    baseUnitQty: Number(effectivePPB),
-                    isBaseUnit: false,
-                },
-                create: {
-                    productId: id,
-                    name: 'Bag',
-                    abbreviation: 'bag',
-                    baseUnitQty: Number(effectivePPB),
-                    isBaseUnit: false,
-                },
-            });
-        }
-
-        // 4. Custom units
-        if (Array.isArray(units)) {
-            for (const productUnit of units) {
-                if (!productUnit?.name || Number(productUnit.baseUnitQty) <= 0) continue;
-                await prisma.productUnit.upsert({
-                    where: { productId_name: { productId: id, name: productUnit.name } },
-                    update: {
-                        abbreviation: productUnit.abbreviation || null,
-                        baseUnitQty: Number(productUnit.baseUnitQty),
-                        sellingPrice: productUnit.sellingPrice == null ? null : Number(productUnit.sellingPrice),
-                        isBaseUnit: Boolean(productUnit.isBaseUnit),
-                    },
-                    create: {
-                        productId: id,
-                        name: productUnit.name,
-                        abbreviation: productUnit.abbreviation || null,
-                        baseUnitQty: Number(productUnit.baseUnitQty),
-                        sellingPrice: productUnit.sellingPrice == null ? null : Number(productUnit.sellingPrice),
-                        isBaseUnit: Boolean(productUnit.isBaseUnit),
-                    },
-                });
+            const configured = await syncProductUnits(tx, { ...updated, stockQuantity: stockQuantity ?? updated.stockQuantity }, units, selectedUnit?.name, undefined, kind);
+            if (stockQuantity !== undefined) validateQuantity(stockQuantity, configured[0], { allowZero: true });
+            if (stockQuantity !== undefined) {
+                const level = updated.branchId ? await tx.inventoryLevel.findUnique({ where: { productId_branchId: { productId: id, branchId: updated.branchId } } }) : null;
+                const oldStock = Number(level?.stockQuantity ?? updated.stockQuantity);
+                const delta = new Decimal(stockQuantity).minus(oldStock).toString();
+                if (!new Decimal(delta).isZero()) await applyStockMovement(tx, { businessId, branchId: updated.branchId, productId: id, quantity: delta, type: 'ADJUSTMENT', note: 'Stock adjusted from Edit Product' });
             }
-        }
+            return tx.product.findUniqueOrThrow({ where: { id }, include: { units: true } });
+        }, { timeout: 30000, maxWait: 10000 });
 
         if (req.user?.id) {
             await AuditService.logAction(
@@ -545,6 +469,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
 
         res.json(withProductImageAlias(product));
     } catch (error) {
+        if (error instanceof ProductUnitError) return res.status(400).json({ error: error.message });
         console.error('Update product error:', error);
         res.status(500).json({ error: 'Internal server error' });
     }
@@ -553,7 +478,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
 export const deleteProduct = async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params as { id: string };
-        const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+        const businessId = req.user?.activeBusinessId;
 
         if (!businessId) {
             return res.status(400).json({ error: 'businessId is required' });
@@ -589,122 +514,179 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
     }
 };
 
-export const adjustStock = async (req: AuthRequest, res: Response) => {
+/**
+ * GET /api/products/:id/inventory?branchId=
+ *
+ * Returns the per-branch stock breakdown plus FEFO lots for a product.
+ * Scoped to the active business so a member can't peek at another tenant.
+ * Used by the mobile POS detail, the dashboard stock tile, and the
+ * "Edit Product" preview.
+ */
+export const getProductInventory = async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params as { id: string };
-        const { stockQuantity, adjustment, branchId, reason } = req.body;
-        const businessId = req.body.businessId || req.user?.activeBusinessId;
+        const businessId = req.user?.activeBusinessId;
+        const branchId = (req.query.branchId as string) || undefined;
 
-        const product = await prisma.product.findUnique({ where: { id } });
-        if (!product) return res.status(404).json({ error: 'Product not found' });
-        if (businessId && product.businessId !== businessId) {
-            return res.status(403).json({ error: 'Forbidden: Access denied to this product' });
+        const product = await prisma.product.findFirst({
+            where: { id, businessId },
+            select: { id: true, businessId: true },
+        });
+        if (!product) {
+            return res.status(404).json({ error: 'Product not found' });
         }
 
-        let targetBranchId = branchId;
-        if (!targetBranchId) {
-            const mainBranch = await prisma.branch.findFirst({
-                where: { businessId: product.businessId, isMain: true }
-            });
-            targetBranchId = mainBranch?.id;
-        }
-        if (!targetBranchId) {
-            return res.status(400).json({ error: 'No branch specified and no main branch found' });
-        }
+        const levels = await prisma.inventoryLevel.findMany({
+            where: {
+                productId: id,
+                ...(branchId ? { branchId } : {}),
+            },
+            include: { branch: { select: { id: true, name: true } } },
+            orderBy: { branch: { isMain: 'desc' } },
+        });
 
-        // Resolve the new absolute stock for this branch.
-        //  - `adjustment` (delta) is the preferred spec — +5 or -3.
-        //  - `stockQuantity` (absolute) is kept for backward-compat with
-        //    any older callers.
-        let newStock: number;
-        let existing: { stockQuantity: Decimal } | null = null;
-        if (typeof adjustment === "number" && !isNaN(adjustment)) {
-            existing = await prisma.inventoryLevel.findUnique({
-                where: {
-                    productId_branchId: { productId: id, branchId: targetBranchId as string },
-                },
-                select: { stockQuantity: true },
-            });
-            const current = existing ? Number(existing.stockQuantity) : 0;
-            newStock = current + Number(adjustment);
-        } else if (typeof stockQuantity === "number" && !isNaN(stockQuantity)) {
-            newStock = Number(stockQuantity);
-        } else {
-            return res.status(400).json({
-                error: "Either 'stockQuantity' (absolute) or 'adjustment' (delta) is required",
-            });
-        }
+        const lots = await prisma.inventoryLot.findMany({
+            where: {
+                productId: id,
+                ...(branchId ? { branchId } : {}),
+                remainingQuantity: { gt: 0 },
+            },
+            orderBy: [{ expirationDate: 'asc' }, { receivedAt: 'asc' }],
+        });
 
-        // Use transaction to keep InventoryLevel and Product.stockQuantity
-        // consistent across the catalog.
-        const result = await prisma.$transaction(async (tx) => {
-            const inv = await tx.inventoryLevel.upsert({
-                where: {
-                    productId_branchId: { productId: id, branchId: targetBranchId as string },
-                },
-                update: { stockQuantity: new Decimal(newStock) },
-                create: {
-                    productId: id,
-                    branchId: targetBranchId as string,
-                    stockQuantity: new Decimal(newStock),
-                },
-            });
-
-            // Update global product stock (sum of all branch levels)
-            const allLevels = await tx.inventoryLevel.findMany({ where: { productId: id } });
-            const totalStock = allLevels.reduce(
-                (sum, level) => sum.plus(level.stockQuantity),
-                new Decimal(0),
-            );
-            await tx.product.update({
-                where: { id },
-                data: { stockQuantity: totalStock },
-            });
-
-            // Record the ledger so audit / inventory_logs surfaces the
-            // adjustment.
-            await tx.stockLog.create({
-                data: {
-                    businessId: product.businessId,
-                    branchId: targetBranchId as string,
-                    productId: id,
-                    type: "ADJUSTMENT",
-                    quantity: new Decimal(
-                        typeof adjustment === "number" ? adjustment : 0,
-                    ),
-                    oldStock: existing
-                        ? new Decimal(Number(existing.stockQuantity))
-                        : new Decimal(0),
-                    newStock: new Decimal(newStock),
-                    note: reason
-                        ? String(reason).slice(0, 200)
-                        : typeof adjustment === "number"
-                          ? `Adjusted by ${adjustment}`
-                          : `Set to ${newStock}`,
-                },
-            });
-
-            return inv;
-        }, { timeout: 30_000, maxWait: 5_000 });
-
-        if (req.user?.id) {
-            await AuditService.logAction(
-                product.businessId,
-                req.user.id,
-                AuditAction.UPDATE,
-                "PRODUCT",
-                product.id,
-                `Adjusted stock for ${product.name} at branch ${targetBranchId}: ${
-                    typeof adjustment === "number"
-                        ? `${adjustment > 0 ? "+" : ""}${adjustment} → ${newStock}`
-                        : `set to ${newStock}`
-                }`,
-            );
-        }
-
-        res.json({ ...result, newStock });
-    } catch (error: any) {
-        console.error("Adjust stock error:", error);
-        res.status(500).json({ error: "Internal server error", details: error.message });
+        res.json({
+            productId: id,
+            levels: levels.map((l) => ({
+                branchId: l.branchId,
+                branchName: l.branch?.name ?? null,
+                stockQuantity: Number(l.stockQuantity),
+                baseQty: Number(l.stockQuantity),
+                lots: lots
+                    .filter((lot) => lot.branchId === l.branchId)
+                    .map((lot) => ({
+                        lotNumber: lot.lotNumber ?? null,
+                        expirationDate: lot.expirationDate ?? null,
+                        receivedAt: lot.receivedAt,
+                        remainingQuantity: Number(lot.remainingQuantity),
+                        initialQuantity: Number(lot.initialQuantity),
+                    })),
+            })),
+        });
+    } catch (error) {
+        console.error('Get product inventory:', error);
+        res.status(500).json({ error: 'Failed to fetch product inventory' });
     }
+};
+
+/**
+ * GET /api/products/barcode/:code
+ *
+ * Mobile scan flow: look up a product by its barcode. Returns the same
+ * product shape as GET /api/products so the cart can `addItem(product)`
+ * without any further transformation.
+ */
+export const getProductByBarcode = async (req: AuthRequest, res: Response) => {
+    try {
+        const code = String(req.params.code || '').trim();
+        if (!code) return res.status(400).json({ error: 'barcode is required' });
+
+        const businessId = req.user?.activeBusinessId;
+        if (!businessId) {
+            return res.status(400).json({ error: 'No active business selected' });
+        }
+
+        // The legacy `Product.barcode` column is unique per business; the
+        // newer `ProductUnit.barcode` is per-product-unit. Search both.
+        const [byLegacy, byProductUnit] = await Promise.all([
+            prisma.product.findFirst({
+                where: { businessId, barcode: code, branchId: req.user?.memberBranchId || req.user?.activeBranchId || undefined },
+                include: {
+                    images: true,
+                    units: true,
+                    unitRef: true,
+                    category: true,
+                    inventoryLevels: { include: { branch: true } },
+                },
+            }),
+            prisma.productUnit.findFirst({
+                where: {
+                    barcode: code,
+                    product: { businessId, branchId: req.user?.memberBranchId || req.user?.activeBranchId || undefined },
+                },
+                include: {
+                    product: {
+                        include: {
+                            images: true,
+                            units: true,
+                            unitRef: true,
+                            category: true,
+                            inventoryLevels: { include: { branch: true } },
+                        },
+                    },
+                },
+            }),
+        ]);
+
+        const product = byLegacy ?? byProductUnit?.product;
+        if (!product) return res.status(404).json({ error: 'Product not found' });
+
+        res.json({...withProductImageAlias(product),selectedProductUnitId:byLegacy ? product.units.find(u=>u.isBaseUnit)?.id : byProductUnit?.id});
+    } catch (error) {
+        console.error('Get product by barcode:', error);
+        res.status(500).json({ error: 'Failed to look up product' });
+    }
+};
+
+/**
+ * GET /api/products/:id
+ *
+ * Single-product fetch — used by Edit Product on mobile and by the web
+ * dashboard's detail dialog. Returns the same unified shape as
+ * GET /api/products so the edit form can prefill from a single payload.
+ */
+export const getProductById = async (req: AuthRequest, res: Response) => {
+    try {
+        const { id } = req.params as { id: string };
+        const businessId = req.user?.activeBusinessId;
+        if(!businessId)return res.status(400).json({error:'Select a business'});
+        const product = await prisma.product.findFirst({
+            where: { id, businessId },
+            include: {
+                images: true,
+                units: true,
+                unitRef: true,
+                category: true,
+                brand: true,
+                inventoryLevels: { include: { branch: true } },
+            },
+        });
+        if (!product) return res.status(404).json({ error: 'Product not found' });
+        if(!['OWNER','MANAGER','PLATFORM_ADMIN'].includes(req.user?.role)&&product.branchId!==req.user?.memberBranchId)return res.status(403).json({error:'Product belongs to another branch'});
+        res.json(withProductImageAlias(product));
+    } catch (error) {
+        console.error('Get product by id:', error);
+        res.status(500).json({ error: 'Failed to load product' });
+    }
+};
+
+export const adjustStock = async (req: AuthRequest, res: Response) => {
+    try {
+        const id = String(req.params.id), businessId = req.user?.activeBusinessId;
+        const branchId = req.body.branchId || req.user?.activeBranchId;
+        const result = await prisma.$transaction(async tx => {
+            await assertBranch(tx, req.user, branchId);
+            await tx.$queryRaw`SELECT id FROM "Product" WHERE id = ${id} FOR UPDATE`;
+            const product = await tx.product.findUnique({ where: { id }, include: { units: true } });
+            assertProductBranch(product, businessId, branchId);
+            const key = req.body.productUnitId || req.body.unitName;
+            const unit = resolveProductUnit(product!, key);
+            const raw = req.body.adjustment ?? req.body.stockQuantity;
+            const converted = quantityToBase(product!, raw, unit.id, { signed: req.body.adjustment !== undefined, allowZero: true });
+            const level = await tx.inventoryLevel.findUnique({ where: { productId_branchId: { productId: id, branchId } } });
+            const delta = req.body.adjustment !== undefined ? converted : converted.minus(level?.stockQuantity || 0);
+            const log = await applyStockMovement(tx, { businessId, branchId, productId: id, quantity: delta, type: 'ADJUSTMENT', note: String(req.body.reason || 'Inventory adjustment'), selectedQuantity: raw, unitMultiplier: String(unit.baseUnitQty), unitName: unit.name, quantityKind: unit.quantityKind || 'COUNT', baseUnitName: product!.baseUnit || '' });
+            return { newStock: log.newStock, stockQuantity: log.newStock };
+        }, { timeout: 30000, maxWait: 10000 });
+        return res.json(result);
+    } catch (error: any) { return res.status(400).json({ error: error.message || 'Stock adjustment failed' }); }
 };

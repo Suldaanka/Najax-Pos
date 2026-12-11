@@ -111,6 +111,7 @@ export const checkAuth = async (req: AuthRequest, res: Response, next: NextFunct
                 
                 req.user.activeBusinessId = firstMembership.businessId;
                 req.user.role = firstMembership.role;
+                req.user.memberBranchId = firstMembership.branchId;
                 req.user.activeBusinessName = firstMembership.business.name;
                 
                 if (process.env.NODE_ENV !== 'production') {
@@ -133,9 +134,12 @@ export const checkAuth = async (req: AuthRequest, res: Response, next: NextFunct
                 }
             });
 
-            if (membership) {
+            if (membership && membership.status === 'ACTIVE') {
                 req.user.role = membership.role;
+                req.user.memberBranchId = membership.branchId;
                 req.user.activeBusinessName = membership.business.name;
+            } else {
+                return res.status(403).json({error:'You no longer have access to this business'});
             }
         }
 

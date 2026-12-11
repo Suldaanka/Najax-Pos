@@ -1,135 +1,7 @@
 import { prisma } from '../lib/prisma';
 
-export interface PlanLimits {
-  name: 'FREE' | 'BASIC' | 'MIDDLE' | 'PREMIUM' | 'BUSINESS' | 'PRO';
-  displayName: string;
-  priceMonthly: number;
-  priceYearly: number;
-  maxProducts: number;
-  maxBranches: number;
-  maxStaff: number;
-  maxImportProducts: number;
-  salesHistoryDays: number; // -1 for unlimited
-  features: {
-    loans: boolean;
-    cartonPieceInventory: boolean;
-    profitAnalytics: boolean;
-    expenseManagement: boolean;
-    advancedReports: boolean;
-    csvExport: boolean;
-    barcodeGeneration: boolean;
-    lowStockAlerts: boolean;
-    productImages: boolean;
-    emailNotifications: boolean;
-    aiFeatures: boolean;
-    prioritySupport: boolean;
-  };
-}
-
-export const PLAN_LIMITS: Record<string, PlanLimits> = {
-  FREE: {
-    name: 'FREE',
-    displayName: 'Free',
-    priceMonthly: 0,
-    priceYearly: 0,
-    maxProducts: 100,
-    maxBranches: 1,
-    maxStaff: 1,
-    maxImportProducts: 20,
-    salesHistoryDays: 30,
-    features: {
-      loans: false,
-      cartonPieceInventory: true, // basic unit conversions always available
-      profitAnalytics: false,
-      expenseManagement: false,
-      advancedReports: false,
-      csvExport: false,
-      barcodeGeneration: true,
-      lowStockAlerts: false,
-      productImages: false,
-      emailNotifications: false,
-      aiFeatures: false,
-      prioritySupport: false,
-    },
-  },
-  BASIC: {
-    name: 'BASIC',
-    displayName: 'Basic',
-    priceMonthly: 5,
-    priceYearly: 50, // ~2 months free
-    maxProducts: 1000,
-    maxBranches: 2,            // intentionally unchanged from earlier — branches/staff
-    maxStaff: 5,               // limits stay the same for Basic
-    maxImportProducts: 500,
-    salesHistoryDays: 365,
-    features: {
-      // Per spec: Basic allows ALL features EXCEPT barcode generation
-      // and CSV export. Branches/staff limits unchanged.
-      loans: true,
-      cartonPieceInventory: true,
-      profitAnalytics: true,
-      expenseManagement: true,
-      advancedReports: true,
-      csvExport: false,           // ← gated
-      barcodeGeneration: false,   // ← gated
-      lowStockAlerts: true,
-      productImages: true,
-      emailNotifications: true,
-      aiFeatures: false,
-      prioritySupport: false,
-    },
-  },
-  MIDDLE: {
-    name: 'MIDDLE',
-    displayName: 'Middle',
-    priceMonthly: 15,
-    priceYearly: 150,
-    maxProducts: 5000,
-    maxBranches: 5,
-    maxStaff: 15,
-    maxImportProducts: 2000,
-    salesHistoryDays: -1, // unlimited
-    features: {
-      loans: true,
-      cartonPieceInventory: true,
-      profitAnalytics: true,
-      expenseManagement: true,
-      advancedReports: true,
-      csvExport: true,
-      barcodeGeneration: true,
-      lowStockAlerts: true,
-      productImages: true,
-      emailNotifications: true,
-      aiFeatures: false,
-      prioritySupport: false,
-    },
-  },
-  PREMIUM: {
-    name: 'PREMIUM',
-    displayName: 'Premium',
-    priceMonthly: 20,
-    priceYearly: 200,
-    maxProducts: -1, // unlimited
-    maxBranches: -1,
-    maxStaff: -1,
-    maxImportProducts: -1,
-    salesHistoryDays: -1,
-    features: {
-      loans: true,
-      cartonPieceInventory: true,
-      profitAnalytics: true,
-      expenseManagement: true,
-      advancedReports: true,
-      csvExport: true,
-      barcodeGeneration: true,
-      lowStockAlerts: true,
-      productImages: true,
-      emailNotifications: true,
-      aiFeatures: true,
-      prioritySupport: true,
-    },
-  },
-};
+import { PLAN_LIMITS, PlanLimits } from '@najax/shared/plans';
+export { PLAN_LIMITS, PlanLimits };
 
 export class SubscriptionService {
   /**
@@ -146,7 +18,7 @@ export class SubscriptionService {
       where: { id: businessId },
       include: {
         subscriptions: {
-          where: { status: 'ACTIVE' },
+          where: { status: 'ACTIVE', paymentStatus: 'SUCCESS' },
           orderBy: { createdAt: 'desc' },
           take: 1,
         },
@@ -164,7 +36,7 @@ export class SubscriptionService {
     }
 
     const activeSub = business.subscriptions[0];
-    const expiry = business.subscriptionExpiry || activeSub?.endDate || null;
+    const expiry = activeSub && activeSub.plan !== 'FREE' ? activeSub.endDate : null;
     let daysRemaining = 0;
     if (expiry) {
       const diffMs = new Date(expiry).getTime() - Date.now();
@@ -175,9 +47,9 @@ export class SubscriptionService {
     // as well as legacy string values for safety during the rollout.
     const rawPlan = String(activeSub?.plan || 'FREE').toUpperCase();
     let planKey: keyof typeof PLAN_LIMITS = 'FREE';
-    if (rawPlan === 'PREMIUM' || rawPlan.includes('PRO')) {
+    if (rawPlan === 'PREMIUM' || rawPlan === 'ENTERPRISE') {
       planKey = 'PREMIUM';
-    } else if (rawPlan === 'MIDDLE') {
+    } else if (rawPlan === 'MIDDLE' || rawPlan === 'PRO') {
       planKey = 'MIDDLE';
     } else if (rawPlan === 'BASIC' || rawPlan.includes('BUSINESS')) {
       planKey = 'BASIC';
@@ -189,7 +61,7 @@ export class SubscriptionService {
     const isExpired = expiry && new Date(expiry).getTime() < Date.now();
     const status = isExpired ? 'EXPIRED' : business.subscriptionStatus || 'ACTIVE';
 
-    const isTrial = activeSub?.amount ? Number(activeSub.amount) === 0 : true;
+    const isTrial = !!activeSub && activeSub.plan !== 'FREE' && Number(activeSub.amount) === 0;
 
     return {
       plan: isExpired ? PLAN_LIMITS.FREE : PLAN_LIMITS[planKey] || PLAN_LIMITS.FREE,
@@ -209,11 +81,10 @@ export class SubscriptionService {
     const [productCount, branchCount, staffCount] = await Promise.all([
       prisma.product.count({ where: { businessId } }),
       prisma.branch.count({ where: { businessId } }),
+      // Limits are for people, not only the literal STAFF role. This includes
+      // the owner and managers, while excluding suspended memberships.
       prisma.businessMember.count({
-        where: {
-          businessId,
-          role: 'STAFF',
-        },
+        where: { businessId, status: { in: ['ACTIVE', 'PENDING'] } },
       }),
     ]);
 
@@ -244,6 +115,8 @@ export class SubscriptionService {
           isExceeded: plan.maxStaff > 0 && staffCount >= plan.maxStaff,
         },
       },
+      storageMode: plan.name === 'FREE' ? 'LOCAL' : 'CLOUD',
+      cloudStorage: plan.name !== 'FREE' && status === 'ACTIVE',
       features: plan.features,
       pricing: {
         free: PLAN_LIMITS.FREE,
@@ -296,10 +169,7 @@ export class SubscriptionService {
     if (plan.maxStaff === -1) return { allowed: true };
 
     const count = await prisma.businessMember.count({
-      where: {
-        businessId,
-        role: 'STAFF',
-      },
+      where: { businessId, status: { in: ['ACTIVE', 'PENDING'] } },
     });
     if (count >= plan.maxStaff) {
       return {

@@ -3,6 +3,8 @@ import { prisma } from '../lib/prisma';
 import { emailService } from '../services/emailService';
 import crypto from 'crypto';
 
+const resetCodeIdentifier = (email: string) => `password-reset-code:${email.trim().toLowerCase()}`;
+
 export class PasswordResetController {
     // Request password reset
     static async requestPasswordReset(req: Request, res: Response) {
@@ -21,29 +23,28 @@ export class PasswordResetController {
             // Don't reveal if user exists or not (security best practice)
             if (!user) {
                 return res.json({
-                    message: 'If an account with that email exists, a password reset link has been sent.'
+                    message: 'If an account with that email exists, a password reset code has been sent.'
                 });
             }
 
-            // Generate reset token
-            const resetToken = crypto.randomBytes(32).toString('hex');
-            const hashedToken = crypto.createHash('sha256').update(resetToken).digest('hex');
-            const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
-
-            // Store token in Verification table
+            const normalizedEmail = String(email).trim().toLowerCase();
+            const code = crypto.randomInt(100000, 1000000).toString();
+            // One active code per account prevents an older email from being
+            // used after the user asks to resend a code.
+            await prisma.verification.deleteMany({
+                where: { identifier: resetCodeIdentifier(normalizedEmail) },
+            });
             await prisma.verification.create({
                 data: {
-                    identifier: `password-reset:${email}`,
-                    value: hashedToken,
-                    expiresAt
-                }
+                    identifier: resetCodeIdentifier(normalizedEmail),
+                    value: crypto.createHash('sha256').update(code).digest('hex'),
+                    expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+                },
             });
-
-            // Send email
-            await emailService.sendPasswordResetEmail(email, resetToken);
+            await emailService.sendPasswordResetCode(normalizedEmail, code);
 
             return res.json({
-                message: 'If an account with that email exists, a password reset link has been sent.'
+                    message: 'If an account with that email exists, a password reset code has been sent.'
             });
         } catch (error) {
             console.error('Request password reset error:', error);
@@ -54,7 +55,19 @@ export class PasswordResetController {
     // Verify reset token
     static async verifyResetToken(req: Request, res: Response) {
         try {
-            const { token } = req.body;
+            const { email, code, token } = req.body;
+
+            if (email && code) {
+                const verification = await prisma.verification.findFirst({
+                    where: {
+                        identifier: resetCodeIdentifier(String(email)),
+                        value: crypto.createHash('sha256').update(String(code)).digest('hex'),
+                        expiresAt: { gt: new Date() },
+                    },
+                });
+                if (!verification) return res.status(400).json({ error: 'Invalid or expired reset code' });
+                return res.json({ valid: true, message: 'Reset code is valid' });
+            }
 
             if (!token) {
                 return res.status(400).json({ error: 'Token is required' });
@@ -92,10 +105,10 @@ export class PasswordResetController {
     // Reset password
     static async resetPassword(req: Request, res: Response) {
         try {
-            const { token, newPassword } = req.body;
+            const { email, code, token, newPassword } = req.body;
 
-            if (!token || !newPassword) {
-                return res.status(400).json({ error: 'Token and new password are required' });
+            if ((!token && (!email || !code)) || !newPassword) {
+                return res.status(400).json({ error: 'Email, reset code, and new password are required' });
             }
 
             // Validate password strength
@@ -103,31 +116,34 @@ export class PasswordResetController {
                 return res.status(400).json({ error: 'Password must be at least 8 characters long' });
             }
 
-            const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-
-            // Find verification record
-            const verification = await prisma.verification.findFirst({
-                where: {
-                    value: hashedToken,
-                    identifier: {
-                        startsWith: 'password-reset:'
+            const verification = token
+                ? await prisma.verification.findFirst({
+                    where: {
+                        value: crypto.createHash('sha256').update(token).digest('hex'),
+                        identifier: { startsWith: 'password-reset:' },
+                        expiresAt: { gt: new Date() },
                     },
-                    expiresAt: {
-                        gt: new Date()
-                    }
-                }
-            });
+                })
+                : await prisma.verification.findFirst({
+                    where: {
+                        identifier: resetCodeIdentifier(String(email)),
+                        value: crypto.createHash('sha256').update(String(code)).digest('hex'),
+                        expiresAt: { gt: new Date() },
+                    },
+                });
 
             if (!verification) {
                 return res.status(400).json({ error: 'Invalid or expired token' });
             }
 
             // Extract email from identifier
-            const email = verification.identifier.replace('password-reset:', '');
+            const resetEmail = token
+                ? verification.identifier.replace('password-reset:', '')
+                : String(email).trim().toLowerCase();
 
             // Find user
             const user = await prisma.user.findUnique({
-                where: { email }
+                where: { email: resetEmail }
             });
 
             if (!user) {

@@ -14,17 +14,17 @@ router.get('/stock-logs/:productId', checkAuth as any, StockLogController.getPro
 
 // Suppliers
 router.get('/suppliers', checkAuth as any, SupplierController.getSuppliers as any);
-router.post('/suppliers', checkAuth as any, checkRole(['OWNER']), SupplierController.createSupplier as any);
-router.put('/suppliers/:id', checkAuth as any, checkRole(['OWNER']), SupplierController.updateSupplier as any);
-router.delete('/suppliers/:id', checkAuth as any, checkRole(['OWNER']), SupplierController.deleteSupplier as any);
+router.post('/suppliers', checkAuth as any, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), SupplierController.createSupplier as any);
+router.put('/suppliers/:id', checkAuth as any, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), SupplierController.updateSupplier as any);
+router.delete('/suppliers/:id', checkAuth as any, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), SupplierController.deleteSupplier as any);
 
 // Purchases
 router.get('/purchases', checkAuth as any, PurchaseController.getPurchases as any);
-router.post('/purchases', checkAuth as any, checkRole(['OWNER']), PurchaseController.createPurchase as any);
-router.delete('/purchases/:id', checkAuth as any, checkRole(['OWNER']), PurchaseController.deletePurchase as any);
+router.post('/purchases', checkAuth as any, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER', 'STAFF']), PurchaseController.createPurchase as any);
+router.delete('/purchases/:id', checkAuth as any, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), PurchaseController.deletePurchase as any);
 
 // Exchange Rates
 router.get('/exchange-rates', checkAuth as any, ExchangeRateController.getExchangeRates as any);
-router.post('/exchange-rates', checkAuth as any, checkRole(['OWNER']), ExchangeRateController.updateExchangeRate as any);
+router.post('/exchange-rates', checkAuth as any, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER']), ExchangeRateController.updateExchangeRate as any);
 
 export default router;

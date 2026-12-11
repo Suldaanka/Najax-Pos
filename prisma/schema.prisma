@@ -2,6 +2,17 @@ generator client {
   provider = "prisma-client-js"
 }
 
+model OfflineReceipt {
+  businessId String
+  userId String
+  operationId String
+  fingerprint String
+  status Int
+  response Json
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  @@id([businessId, userId, operationId])
+}
+
 datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")
@@ -155,6 +166,17 @@ model Business {
   refunds            Refund[]
   notifications      Notification[]
   units              Unit[]
+  // PHASE 7+ — financial management relations
+  financialAccounts      FinancialAccount[]
+  ledgerAccounts         LedgerAccount[]
+  journalEntries        JournalEntry[]
+  accountTransactions    AccountTransaction[]
+  financialTransfers    FinancialTransfer[]
+  financialAdjustments  FinancialAdjustment[]
+  expensePayments       ExpensePayment[]
+  supplierPayments      SupplierPayment[]
+  customerPayments      CustomerPayment[]
+  unpostedOperations    UnpostedOperation[]
 }
 
 model RecurringExpense {
@@ -194,6 +216,7 @@ enum PaymentStatus {
 }
 
 model Product {
+  unitConfigIssue String?
   id                String           @id @default(cuid())
   businessId        String
   // Branch that OWNS this product (spec §1.3 / §4 — products are branch-scoped).
@@ -215,7 +238,16 @@ model Product {
   sellingPrice      Decimal
   stockQuantity     Decimal          @default(0)
   lowStockThreshold Int              @default(5)
-  unit              String?          @default("pcs")
+  // How this product is measured: COUNT (pieces), WEIGHT (grams) or VOLUME
+  // (millilitres). A product never mixes the three.
+  measurementKind   String           @default("COUNT")
+  // Smallest unit stock is kept in. Always pcs, g or ml — it follows the
+  // measurement kind and cannot be chosen freely.
+  baseUnit          String           @default("pcs")
+  // The unit stock is received in, e.g. "Sack", and how many base units one
+  // of it holds (a 50 kg sack of sugar = 50,000 g).
+  purchaseUnitName  String?
+  purchaseUnitQuantity Decimal?
   unitId            String?
   imageUrl          String?
   createdAt         DateTime         @default(now())
@@ -239,6 +271,7 @@ model Product {
   stockTransferItems StockTransferItem[]
   stockLogs         StockLog[]
   inventoryLevels   InventoryLevel[]
+  inventoryLots     InventoryLot[]
   refundItems       RefundItem[]
 
   @@unique([businessId, barcode])
@@ -295,15 +328,24 @@ model Sale {
   paymentCurrency    String        @default("USD")
   exchangeRate       Decimal?
   paidAmountShiling  Decimal?
+  // Financial account the money was received into. Nullable: a credit sale
+  // receives no cash, and a cash sale whose account cannot be resolved is
+  // queued in UnpostedOperation instead of being dropped (see
+  // resolveFinancialAccount in financialPosting.ts).
+  financialAccountId String?
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
   loan               Loan?
+  financialAccount   FinancialAccount? @relation("SaleFinancialAccount", fields: [financialAccountId], references: [id], onDelete: SetNull)
   business           Business      @relation(fields: [businessId], references: [id])
   branch             Branch?       @relation(fields: [branchId], references: [id])
   customer           Customer?     @relation(fields: [customerId], references: [id])
   staff              User?         @relation(fields: [staffId], references: [id])
   items              SaleItem[]
   refunds            Refund[]
+  // PHASE 7+ — financial module back-relations
+  journalEntries     JournalEntry[]
+  customerPayments   CustomerPayment[]
 
   @@index([businessId])
   @@index([staffId])
@@ -312,6 +354,11 @@ model Sale {
 }
 
 model SaleItem {
+  unitMultiplier Decimal?
+  quantityKind String?
+  baseUnitName String?
+  unitSellingPrice Decimal?
+  discountPercentage Decimal @default(0)
   id            String       @id @default(cuid())
   saleId        String
   productId     String
@@ -320,12 +367,29 @@ model SaleItem {
   quantity      Decimal
   baseQty       Decimal?      // quantity converted to base unit (piece-equivalent)
   price         Decimal
+  // Cost per BASE unit captured at sale time. Without this snapshot, COGS has
+  // to read Product.costPrice at report time and a later price change silently
+  // rewrites historical profit (spec §5 — "historical cost snapshots").
+  // Populated from the resolved product/ProductUnit cost when the sale posts.
+  costSnapshot  Decimal?
   product       Product      @relation(fields: [productId], references: [id])
   productUnit   ProductUnit? @relation(fields: [productUnitId], references: [id], onDelete: SetNull)
   sale          Sale         @relation(fields: [saleId], references: [id], onDelete: Cascade)
 
   @@index([saleId])
   @@index([productId])
+}
+
+model LoanItem {
+  id        String   @id @default(cuid())
+  loanId    String
+  amount    Decimal
+  type      String
+  note      String?
+  createdAt DateTime @default(now())
+  loan      Loan     @relation(fields: [loanId], references: [id], onDelete: Cascade)
+
+  @@index([loanId])
 }
 
 model Loan {
@@ -346,22 +410,13 @@ model Loan {
   customer        Customer   @relation(fields: [customerId], references: [id])
   sale            Sale?      @relation(fields: [saleId], references: [id])
   items           LoanItem[]
+  // PHASE 7+ — financial module back-relations
+  journalEntries      JournalEntry[]
+  customerPayments    CustomerPayment[]
 
   @@index([businessId])
   @@index([customerId])
   @@index([branchId])
-}
-
-model LoanItem {
-  id        String   @id @default(cuid())
-  loanId    String
-  amount    Decimal
-  type      String
-  note      String?
-  createdAt DateTime @default(now())
-  loan      Loan     @relation(fields: [loanId], references: [id])
-
-  @@index([loanId])
 }
 
 model Expense {
@@ -377,10 +432,20 @@ model Expense {
   categoryId  String?
   categoryRef ExpenseCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   date        DateTime @default(now())
+  // Paid-expense support: which financial account money left, and in which
+  // currency. When financialAccountId is null the expense is recorded as an
+  // accrued liability (Dr Expense / Cr Accrued Expenses Payable) and does NOT
+  // reduce any account balance until an ExpensePayment settles it.
+  currency          String  @default("USD")
+  financialAccountId String?
   createdAt   DateTime @default(now())
   business    Business @relation(fields: [businessId], references: [id])
   branch      Branch?  @relation(fields: [branchId], references: [id])
   user        User     @relation(fields: [userId], references: [id])
+  financialAccount FinancialAccount? @relation("ExpenseFinancialAccount", fields: [financialAccountId], references: [id], onDelete: SetNull)
+  // PHASE 7+ — financial module back-relations
+  journalEntries    JournalEntry[]
+  payments           ExpensePayment[]
 
   @@index([businessId])
   @@index([userId])
@@ -411,13 +476,22 @@ model Purchase {
   supplierId  String
   totalAmount Decimal
   status      String         @default("COMPLETED")
+  // NULL ⇒ the purchase is on credit (Dr Inventory / Cr Accounts Payable).
+  // Set  ⇒ the supplier was paid from this account at purchase time
+  //         (Dr Inventory / Cr FinancialAccount), no payable is created.
+  financialAccountId String?
+  currency    String         @default("USD")
   date        DateTime       @default(now())
   createdAt   DateTime       @default(now())
   updatedAt   DateTime       @updatedAt
   business    Business       @relation(fields: [businessId], references: [id])
   branch      Branch?        @relation(fields: [branchId], references: [id])
   supplier    Supplier       @relation(fields: [supplierId], references: [id])
+  financialAccount FinancialAccount? @relation("PurchaseFinancialAccount", fields: [financialAccountId], references: [id], onDelete: SetNull)
   items       PurchaseItem[]
+  // PHASE 7+ — financial module back-relations
+  journalEntries  JournalEntry[]
+  payments       SupplierPayment[]
 
   @@index([businessId])
   @@index([supplierId])
@@ -425,17 +499,54 @@ model Purchase {
 }
 
 model PurchaseItem {
-  id         String   @id @default(cuid())
-  purchaseId String
-  productId  String?
-  quantity   Decimal
-  costPrice  Decimal
-  itemName   String?
+  quantityKind String?
+  baseUnitName String?
+  unitCostPrice Decimal?
+  id             String   @id @default(cuid())
+  purchaseId     String
+  productId      String?
+  quantity       Decimal
+  costPrice      Decimal
+  itemName       String?
+  // Unit metadata captured at purchase time so historical stock
+  // valuations stay accurate even if the product's packaging
+  // conversion later changes. costPrice above is the per-base-unit
+  // cost (=costPerUnit / unitMultiplier).
+  unitId         String?
+  unitName       String?
+  productUnitId  String?
+  baseQty        Decimal?
+  unitMultiplier Decimal?
+  inventoryLots InventoryLot[]
   product    Product? @relation(fields: [productId], references: [id])
   purchase   Purchase @relation(fields: [purchaseId], references: [id])
 
   @@index([purchaseId])
   @@index([productId])
+}
+
+// Inventory is received in lots because a product can arrive on different
+// dates and therefore have multiple expiration dates at the same branch.
+// Quantities remain in the product's canonical base unit.
+model InventoryLot {
+  id                String   @id @default(cuid())
+  productId         String
+  branchId          String
+  purchaseItemId    String?
+  lotNumber         String?
+  receivedAt        DateTime @default(now())
+  expirationDate    DateTime?
+  initialQuantity   Decimal
+  remainingQuantity Decimal
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  product      Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  branch       Branch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  purchaseItem PurchaseItem? @relation(fields: [purchaseItemId], references: [id], onDelete: SetNull)
+
+  @@index([productId, branchId, expirationDate])
+  @@index([branchId, expirationDate])
 }
 
 model ExchangeRate {
@@ -495,6 +606,7 @@ enum PaymentMethod {
   SAHAL
   WAAFI
   PBWALLET
+  CARD
   OTHER
 }
 
@@ -505,6 +617,11 @@ enum BusinessType {
 }
 
 model StockLog {
+  selectedQuantity Decimal?
+  unitMultiplier Decimal?
+  unitName String?
+  quantityKind String?
+  baseUnitName String?
   id         String       @id @default(cuid())
   businessId String
   branchId   String?
@@ -550,6 +667,7 @@ model Branch {
   business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
 
   inventoryLevels InventoryLevel[]
+  inventoryLots   InventoryLot[]
   loans           Loan[]
   sales           Sale[]
   purchases       Purchase[]
@@ -565,6 +683,16 @@ model Branch {
   products        Product[]         @relation("ProductBranch")
   importedProducts Product[]        @relation("ProductSourceBranch")
   notifications   Notification[]
+  // PHASE 7+ — financial module back-relations (named to match FK aliases)
+  financialAccounts  FinancialAccount[]
+  journalEntries    JournalEntry[]
+  accountTransactions AccountTransaction[]
+  financialTransfers FinancialTransfer[] @relation("TransferBranch")
+  financialAdjustments FinancialAdjustment[] @relation("AdjustmentBranch")
+  expensePayments ExpensePayment[]
+  supplierPayments SupplierPayment[]
+  customerPayments CustomerPayment[]
+  unpostedOperations UnpostedOperation[]
 
   @@index([businessId])
   @@index([managerId])
@@ -629,11 +757,23 @@ model Refund {
 }
 
 model RefundItem {
-  id        String  @id @default(cuid())
-  refundId  String
-  productId String
-  quantity  Decimal
-  amount    Decimal
+  saleItemId String?
+  unitPrice Decimal?
+  quantityKind String?
+  baseUnitName String?
+  @@index([saleItemId])
+  id            String  @id @default(cuid())
+  refundId      String
+  productId     String
+  quantity      Decimal
+  amount        Decimal
+  // Unit metadata captured at refund time so stock restocks by the
+  // correct base-unit amount even if the product's packaging later
+  // changes.
+  unitId        String?
+  unitName      String?
+  baseQty       Decimal?
+  unitMultiplier Decimal?
 
   product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
   refund  Refund  @relation(fields: [refundId], references: [id], onDelete: Cascade)
@@ -677,6 +817,15 @@ model ProductImage {
 // ProductUnit — selling units per product (piece / carton / box / pack etc.)
 // with explicit conversion to the product's base unit. Spec §20.
 model ProductUnit {
+  costPrice Decimal?
+  priceMode         String   @default("MANUAL")
+  quantityKind String @default("COUNT")
+  conversionQuantity Decimal?
+  conversionUnitCode String?
+  // The measurement unit this row represents (pcs, g, kg, ml, L, sack, ...).
+  // Fixed units convert through the shared constants; packages carry their
+  // own size in baseUnitQty.
+  unitCode    String?
   id              String  @id @default(cuid())
   productId       String
   name            String // "Piece", "Carton", "Bag"
@@ -701,6 +850,10 @@ model ExpenseCategory {
   businessId String
   name       String
   isSystem   Boolean   @default(false) // built-in defaults shipped with the app
+  // Maps this category to a LedgerAccount code so the P&L breaks expenses out
+  // by category instead of collapsing them into one operating-expense line.
+  // NULL ⇒ falls back to 6000 Operating Expenses.
+  ledgerCode String?
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
   business   Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
@@ -736,6 +889,8 @@ model HeldCart {
 }
 
 model HeldCartItem {
+  quantityKind String?
+  baseUnitName String?
   id             String  @id @default(cuid())
   heldCartId     String
   productId      String
@@ -744,6 +899,10 @@ model HeldCartItem {
   unitPrice      Decimal
   unitName       String // snapshotted at hold-time in case product unit is later deleted
   productName    String // snapshotted at hold-time
+  // baseQty is resolved at hold-time so the resume path can convert
+  // back into the same units without re-resolving the product.
+  baseQty        Decimal?
+  unitMultiplier Decimal?
 
   heldCart     HeldCart    @relation(fields: [heldCartId], references: [id], onDelete: Cascade)
   product      Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
@@ -790,6 +949,9 @@ enum StockTransferStatus {
 }
 
 model StockTransferItem {
+  unitMultiplier Decimal?
+  quantityKind String?
+  baseUnitName String?
   id              String  @id @default(cuid())
   transferId      String
   productId       String
@@ -875,4 +1037,408 @@ model Unit {
   @@unique([businessId, code])
   @@index([businessId])
   @@index([category])
+}
+
+// =============================================================================
+// PHASE 7+ — Financial Management Module (additive, safe migrations)
+// All new tables are nullable-foreign-keyed to existing rows so the
+// migration backfills without rewriting historical data.
+// =============================================================================
+
+enum AccountType {
+  CASH              // physical till / drawer
+  MOBILE_WALLET     // EVC Plus, ZAAD, eDahab, Sahal, Waafi, …
+  BANK             // bank account
+  OTHER            // PayPal, Stripe, custom — treated as a cash equivalent
+}
+
+enum AccountTxnDirection {
+  DEBIT
+  CREDIT
+}
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+enum JournalSource {
+  SALE             // cash sale → account receives money
+  SALE_CREDIT      // credit sale → account does NOT move (creates receivable)
+  LOAN_RECEIPT     // customer pays down a loan → account receives money
+  EXPENSE          // cash expense → account pays money
+  EXPENSE_LIABILITY // unpaid expense recorded → liability increases
+  EXPENSE_PAYMENT  // paying a previously-recorded unpaid expense
+  PURCHASE         // cash purchase → account pays money
+  PURCHASE_CREDIT  // credit purchase → inventory + liability, account untouched
+  SUPPLIER_PAYMENT // paying down a supplier payable → account pays money
+  TRANSFER_IN      // other side of a transfer
+  TRANSFER_OUT     // this side of a transfer
+  ADJUSTMENT       // manual balance correction
+  REFUND           // cash refund → account pays money
+  OPENING          // backfill opening balance
+}
+
+enum JournalStatus {
+  PENDING          // the user clicked save but the work isn't done
+  POSTED           // the double-entry lines balance and the accounts moved
+  REVERSED         // a later reversal entry cancelled this one
+}
+
+enum TransferStatus {
+  DRAFT
+  COMPLETED
+  REVERSED
+}
+
+// One financial account per real-world money bucket. The opening balance
+// is captured once at create-time; the current balance is a SUM() of the
+// posted JournalEntry lines, refreshed by triggers maintained in the
+// ledger service so reads stay cheap.
+model FinancialAccount {
+  id            String      @id @default(cuid())
+  businessId    String
+  branchId      String?
+  name          String      // "EVC Plus", "ZAAD", "Bank — Salaam", "Cash Drawer"
+  type          AccountType
+  currency      String      @default("USD")
+  openingBalance Decimal     @default(0)
+  currentBalance Decimal     @default(0)
+  description   String?
+  isActive      Boolean     @default(true)
+  // Account-specific policy toggles. Persisted here so behaviour is
+  // configurable per account without hard-coding in code.
+  allowNegative Boolean     @default(false)  // bank overdraft ok, cash drawer not
+  isWallet      Boolean     @default(false)  // mobile-money provider
+  walletCode    String?                       // "EVC", "ZAAD", "eDahab"…
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  business      Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch        Branch?     @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  lines         JournalLine[]
+  txnEntries    AccountTransaction[] @relation("AccountTxnAccount")
+  transfersIn   FinancialTransfer[] @relation("TransferTo")
+  transfersOut  FinancialTransfer[] @relation("TransferFrom")
+  // Back-relations for payment tables (named to match FK aliases)
+  expensePayments   ExpensePayment[]    @relation("ExpensePaymentAccount")
+  supplierPayments  SupplierPayment[]   @relation("SupplierPaymentAccount")
+  customerPayments  CustomerPayment[]   @relation("CustomerPaymentAccount")
+  adjustments       FinancialAdjustment[]
+  sales             Sale[]            @relation("SaleFinancialAccount")
+  purchases         Purchase[]        @relation("PurchaseFinancialAccount")
+  expenses          Expense[]         @relation("ExpenseFinancialAccount")
+
+  @@unique([businessId, branchId, name])
+  @@index([businessId])
+  @@index([branchId])
+  @@index([type])
+}
+
+// One row per atomic financial event (a sale, a payment, a transfer).
+// Lines under the same entry must sum to zero (debits == credits).
+model JournalEntry {
+  id            String         @id @default(cuid())
+  businessId    String
+  branchId      String?
+  // A human-readable, business-scoped reference so the entry can be
+  // matched to its source document (sale, purchase, …) without exposing
+  // every FK on this table.
+  reference     String         // "SALE-000123", "PO-0007", "TR-…"
+  source        JournalSource
+  status        JournalStatus  @default(POSTED)
+  description   String?
+  occurredAt    DateTime       @default(now())
+  createdById   String?
+  // Foreign keys to the originating document. Nullable because the same
+  // entry can be raised from a manual journal (no source document) or
+  // a transfer (no sale/purchase).
+  saleId        String?
+  purchaseId    String?
+  expenseId     String?
+  loanId        String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  business      Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch        Branch?        @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  lines         JournalLine[]
+  accountTxns   AccountTransaction[] @relation("AccountTxnEntry")
+  expense       Expense?       @relation(fields: [expenseId], references: [id], onDelete: SetNull)
+  sale          Sale?          @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  purchase      Purchase?      @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  loan          Loan?          @relation(fields: [loanId], references: [id], onDelete: SetNull)
+  transfer      FinancialTransfer? @relation("TransferJournalEntry")
+  adjustment    FinancialAdjustment?
+
+  @@unique([businessId, reference])
+  @@index([businessId])
+  @@index([branchId])
+  @@index([source])
+  @@index([occurredAt])
+}
+
+// Ledger accounts represent accounting categories; they are separate from
+// FinancialAccount, which represents a real-world place money is held.
+model LedgerAccount {
+  id            String              @id @default(cuid())
+  businessId    String
+  code          String
+  name          String
+  type          LedgerAccountType
+  normalBalance AccountTxnDirection
+  isSystem      Boolean             @default(false)
+  isActive      Boolean             @default(true)
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  business      Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lines         JournalLine[]
+
+  @@unique([businessId, code])
+  @@index([businessId, type])
+}
+
+// Exactly one of accountId and ledgerAccountId is set. Account metadata is
+// snapshotted so historical reports survive account renames.
+model JournalLine {
+  id              String              @id @default(cuid())
+  entryId         String
+  accountId       String?
+  ledgerAccountId String?
+  direction       AccountTxnDirection
+  amount          Decimal
+  // Snapshot of the account at posting time so historical reports stay
+  // readable even if the master account is renamed or merged.
+  accountName     String
+  accountCode     String?
+  accountKind     LedgerAccountType
+  currency        String              @default("USD")
+  // Converted to the business's base currency for reporting.
+  baseCurrency    String              @default("USD")
+  baseAmount      Decimal
+  exchangeRate    Decimal?
+  description     String?
+
+  entry           JournalEntry       @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  account         FinancialAccount?   @relation(fields: [accountId], references: [id])
+  ledgerAccount   LedgerAccount?      @relation(fields: [ledgerAccountId], references: [id])
+  txn             AccountTransaction? @relation("AccountTxnLine")
+
+  @@index([entryId])
+  @@index([accountId])
+  @@index([ledgerAccountId])
+}
+
+// User-friendly view of the same line items, with a friendly label so
+// statements render without joining back to the source document. We
+// keep this in lock-step with the underlying JournalLine so balances
+// always agree.
+model AccountTransaction {
+  id              String          @id @default(cuid())
+  businessId      String
+  branchId        String?
+  accountId       String
+  journalLineId   String          @unique
+  journalEntryId  String
+  // The post direction for quick reads. The authoritative balance
+  // column lives on FinancialAccount.currentBalance.
+  direction       AccountTxnDirection
+  amount          Decimal
+  currency        String          @default("USD")
+  baseAmount      Decimal
+  occurredAt      DateTime
+  description     String?
+  reference       String?
+
+  business        Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch          Branch?         @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  account         FinancialAccount @relation("AccountTxnAccount", fields: [accountId], references: [id])
+  journalLine     JournalLine     @relation("AccountTxnLine", fields: [journalLineId], references: [id], onDelete: Cascade)
+  journalEntry    JournalEntry    @relation("AccountTxnEntry", fields: [journalEntryId], references: [id], onDelete: Cascade)
+
+  @@index([businessId])
+  @@index([accountId])
+  @@index([branchId])
+  @@index([occurredAt])
+}
+
+// A movement of money from one FinancialAccount to another. Both sides
+// share the same JournalEntry; the transfer row exists to make "show me
+// all transfers" a simple query.
+model FinancialTransfer {
+  id            String          @id @default(cuid())
+  businessId    String
+  branchId      String?
+  fromAccountId String
+  toAccountId   String
+  amount        Decimal
+  currency      String          @default("USD")
+  exchangeRate  Decimal?
+  baseAmount    Decimal
+  status        TransferStatus  @default(COMPLETED)
+  note          String?
+  journalEntryId String?         @unique
+  createdById   String?
+  createdAt     DateTime        @default(now())
+
+  business      Business         @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch        Branch?          @relation("TransferBranch", fields: [branchId], references: [id], onDelete: SetNull)
+  fromAccount    FinancialAccount @relation("TransferFrom", fields: [fromAccountId], references: [id])
+  toAccount      FinancialAccount @relation("TransferTo", fields: [toAccountId], references: [id])
+  journalEntry  JournalEntry?    @relation("TransferJournalEntry", fields: [journalEntryId], references: [id], onDelete: SetNull)
+
+  @@index([businessId])
+  @@index([branchId])
+  @@index([fromAccountId])
+  @@index([toAccountId])
+}
+
+// Manual correction. Either the signed amount on a single line, or
+// paired credit/debit lines for a revalued opening balance.
+model FinancialAdjustment {
+  id            String         @id @default(cuid())
+  businessId    String
+  branchId      String?
+  accountId     String
+  amount        Decimal        // signed
+  currency      String         @default("USD")
+  baseAmount    Decimal
+  reason        String
+  journalEntryId String?       @unique
+  createdById   String?
+  createdAt     DateTime       @default(now())
+
+  business      Business         @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch        Branch?          @relation("AdjustmentBranch", fields: [branchId], references: [id], onDelete: SetNull)
+  account       FinancialAccount @relation(fields: [accountId], references: [id])
+  journalEntry  JournalEntry?   @relation(fields: [journalEntryId], references: [id], onDelete: SetNull)
+
+  @@index([businessId])
+  @@index([accountId])
+}
+
+// Which financial account paid for an expense. Nullable for unpaid.
+model ExpensePayment {
+  id          String     @id @default(cuid())
+  businessId  String
+  branchId    String?
+  expenseId   String
+  accountId   String
+  amount      Decimal
+  currency    String     @default("USD")
+  baseAmount  Decimal
+  paidAt      DateTime   @default(now())
+  note        String?
+
+  business    Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch      Branch?    @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  expense     Expense    @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  account     FinancialAccount @relation("ExpensePaymentAccount", fields: [accountId], references: [id])
+
+  @@index([businessId])
+  @@index([accountId])
+}
+
+// Which financial account paid a supplier. Nullable for unpaid.
+model SupplierPayment {
+  id          String     @id @default(cuid())
+  businessId  String
+  branchId    String?
+  purchaseId  String
+  accountId   String
+  amount      Decimal
+  currency    String     @default("USD")
+  baseAmount  Decimal
+  paidAt      DateTime   @default(now())
+  note        String?
+
+  business    Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch      Branch?    @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  purchase    Purchase   @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  account     FinancialAccount @relation("SupplierPaymentAccount", fields: [accountId], references: [id])
+
+  @@index([businessId])
+  @@index([purchaseId])
+  @@index([accountId])
+}
+
+// Which financial account received a customer payment (loan or sale).
+model CustomerPayment {
+  id          String     @id @default(cuid())
+  businessId  String
+  branchId    String?
+  loanId      String?
+  saleId      String?
+  accountId   String
+  amount      Decimal
+  currency    String     @default("USD")
+  baseAmount  Decimal
+  paidAt      DateTime   @default(now())
+  note        String?
+
+  business    Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch      Branch?    @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  loan        Loan?      @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  sale        Sale?      @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  account     FinancialAccount @relation("CustomerPaymentAccount", fields: [accountId], references: [id])
+
+  customerPaymentId String?
+
+  @@index([businessId])
+  @@index([loanId])
+  @@index([saleId])
+  @@index([accountId])
+}
+
+// A financial event that could not be posted because no matching
+// FinancialAccount existed yet. The POS must never fail because the ledger is
+// not configured, so these are queued instead of dropped — they stay visible in
+// the UI until an account is set up and they are posted, or until they are
+// explicitly discarded.
+enum UnpostedOperationKind {
+  SALE
+  PURCHASE
+  EXPENSE
+  EXPENSE_PAYMENT
+  LOAN_PAYMENT
+  SUPPLIER_PAYMENT
+  REFUND
+}
+
+enum UnpostedOperationStatus {
+  PENDING
+  RESOLVED
+  DISCARDED
+}
+
+model UnpostedOperation {
+  id         String                @id @default(cuid())
+  businessId String
+  branchId   String?
+  kind       UnpostedOperationKind
+  sourceId   String
+  reference  String
+  reason     String
+  amount     Decimal
+  currency   String                @default("USD")
+  // Snapshot of everything posting needs, captured at the time of the original
+  // event. Re-reading the source row later could return different numbers
+  // (a cost price may have been edited), which would post a wrong amount.
+  payload      Json
+  status       UnpostedOperationStatus @default(PENDING)
+  createdAt    DateTime              @default(now())
+  resolvedAt   DateTime?
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch?  @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  // Idempotency: one queue row per source event, however many times the
+  // originating request is replayed.
+  @@unique([businessId, kind, sourceId])
+  @@index([businessId, status])
+  @@index([kind])
 }

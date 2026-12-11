@@ -7,6 +7,7 @@ import { auth } from './lib/auth';
 // Routes
 import authRoutes from './routes/auth';
 import { AuthController } from './controllers/authController';
+import { PasswordResetController } from './controllers/passwordResetController';
 import businessRoutes from './routes/business';
 import productRoutes from './routes/product';
 import staffRoutes from './routes/staff';
@@ -31,6 +32,9 @@ import stockTransferRoutes from './routes/stockTransferRoutes';
 import notificationRoutes from './routes/notificationRoutes';
 import unitRoutes from './routes/unitRoutes';
 import uploadRoutes from './routes/uploadRoutes';
+import offlineRoutes from './routes/offline';
+import financialRoutes from './routes/financialRoutes';
+import { offlineWrites } from './middlewares/offlineMiddleware';
 
 const app = express();
 
@@ -44,14 +48,18 @@ app.use((req, res, next) => {
 app.set('trust proxy', true);
 
 // CORS must come before Better Auth handler
+const allowedOrigins = (process.env.CORS_ORIGINS || process.env.FRONTEND_URL || '')
+    .split(',').map((origin) => origin.trim()).filter(Boolean);
 app.use(cors({
     origin: (origin, callback) => {
-        // Echo back actual origin or return true when origin is absent (mobile/same-origin/server-to-server)
-        callback(null, origin ? origin : true);
+        // Requests without an Origin are native/mobile or same-origin calls.
+        // Credentialed browser requests must be from an explicitly configured UI.
+        if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+        callback(new Error('Origin is not allowed by CORS'));
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'x-session-token'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'x-session-token', 'x-najax-operation', 'x-najax-business'],
     exposedHeaders: ['Set-Cookie'],
 }));
 
@@ -60,6 +68,10 @@ app.use(cors({
 // otherwise Better Auth's catch-all consumes them before the custom routes run.
 app.post('/api/auth/verify-email/send-code', express.json(), AuthController.sendVerificationCode);
 app.post('/api/auth/verify-email/code', express.json(), AuthController.verifyCode);
+// These must be registered before Better Auth's /api/auth catch-all.
+app.post('/api/auth/password-reset/request', express.json(), PasswordResetController.requestPasswordReset);
+app.post('/api/auth/password-reset/verify', express.json(), PasswordResetController.verifyResetToken);
+app.post('/api/auth/password-reset/reset', express.json(), PasswordResetController.resetPassword);
 app.use('/api/auth', (req, res) => toNodeHandler(auth)(req, res));
 
 app.use(helmet());
@@ -67,6 +79,9 @@ app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Mount Routes
+app.use('/api/offline', offlineRoutes);
+app.use(offlineWrites);
+app.use('/api/finance', financialRoutes);
 app.use('/api/units', unitRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/business', businessRoutes);

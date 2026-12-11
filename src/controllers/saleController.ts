@@ -4,7 +4,11 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 import Decimal from 'decimal.js';
 import { Prisma, AuditAction } from '@prisma/client';
 import { AuditService } from '../services/auditService';
-import { loadProductsForConversion, toBaseUnit, findUnit } from '../services/unitConversion';
+import { loadProductsForConversion, findUnit, resolveSaleUnit } from '../services/unitConversion';
+
+import { resolveProductUnit, quantityToBase, toBaseQuantity, saleLine, stockAfterSale, UnitConfigurationError } from '@najax/shared/unit-policy';
+import { assertBranch, assertProductBranch } from '../services/unitScope';
+import { postSale } from '../services/financialPosting';
 
 export class SaleController {
     static async createSale(req: AuthRequest, res: Response) {
@@ -17,7 +21,9 @@ export class SaleController {
             });
 
             // Resolve active business ID with fallbacks
-            let activeBusinessId = req.body.businessId || user?.activeBusinessId || req.user?.activeBusinessId;
+            // The active membership is the only authority for tenant scope.
+            // Never allow a caller to select another business with businessId.
+            let activeBusinessId = user?.activeBusinessId || req.user?.activeBusinessId;
             if (!activeBusinessId && user?.id) {
                 const membership = await prisma.businessMember.findFirst({
                     where: { userId: user.id },
@@ -55,6 +61,11 @@ export class SaleController {
                 });
                 targetBranchId = mainBranch?.id || null;
             }
+            const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+            const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
+            if (!isBusinessAdmin && memberBranchId && targetBranchId !== memberBranchId) {
+                return res.status(403).json({ error: 'You can only create sales for your assigned branch' });
+            }
 
             // Validate customer
             let validCustomerId: string | null = (customerId && customerId !== 'cash' && customerId !== 'null' && customerId !== 'undefined') ? customerId : null;
@@ -79,6 +90,7 @@ export class SaleController {
             else if (normalizedMethod === 'SAHAL') mappedPaymentMethod = 'SAHAL';
             else if (normalizedMethod === 'WAAFI') mappedPaymentMethod = 'WAAFI';
             else if (normalizedMethod === 'PBWALLET') mappedPaymentMethod = 'PBWALLET';
+            else if (normalizedMethod === 'CARD' || normalizedMethod === 'CREDITCARD' || normalizedMethod === 'DEBITCARD' || normalizedMethod === 'PAYMENTCARD') mappedPaymentMethod = 'CARD';
             else mappedPaymentMethod = 'OTHER';
 
             const isLoan = rawMethod.toLowerCase() === 'loan' || normalizedMethod === 'LOAN';
@@ -97,10 +109,10 @@ export class SaleController {
                 }
                 const qty = Number(item.quantity);
                 const price = Number(item.price);
-                if (isNaN(qty) || qty <= 0) {
+                if (!Number.isFinite(qty) || qty <= 0) {
                     return res.status(400).json({ error: `Invalid quantity for item: ${item.productId}` });
                 }
-                if (isNaN(price) || price < 0) {
+                if (!Number.isFinite(price) || price < 0) {
                     return res.status(400).json({ error: `Invalid price for item: ${item.productId}` });
                 }
             }
@@ -108,7 +120,7 @@ export class SaleController {
             // Validate products exist
             const productIds = items.map((i: any) => i.productId);
             const dbProducts = await prisma.product.findMany({
-                where: { id: { in: productIds } }
+                where: { id: { in: productIds }, businessId: activeBusinessId }
             });
             const productMap = new Map(dbProducts.map(p => [p.id, p]));
 
@@ -118,67 +130,46 @@ export class SaleController {
                 }
             }
 
-            const [productsForConversion, businessUnits] = await Promise.all([
-                loadProductsForConversion(productIds),
-                prisma.unit.findMany({ where: { businessId: activeBusinessId } }),
-            ]);
-
-            const normalizedItems = items.map((item: any) => {
-                const product = productsForConversion.get(item.productId);
-                const unit = product
-                    ? product.units.find((candidate: any) => candidate.id === item.productUnitId)
-                        ?? findUnit(product, item.unitName)
-                    : null;
-
-                let unitMultiplier = 1;
-                if (item.baseUnitQty && Number(item.baseUnitQty) > 0) {
-                    unitMultiplier = Number(item.baseUnitQty);
-                } else if (unit && unit.baseUnitQty) {
-                    unitMultiplier = Number(unit.baseUnitQty);
-                } else if (item.unitName) {
-                    const norm = String(item.unitName).toLowerCase();
-                    const busUnit = businessUnits.find(
-                        (u) =>
-                            u.id === item.productUnitId ||
-                            u.name.toLowerCase() === norm ||
-                            u.code.toLowerCase() === norm
-                    );
-                    if (busUnit && busUnit.unitCount) {
-                        unitMultiplier = Number(busUnit.unitCount);
-                    } else if ((norm === 'carton' || norm === 'ctn') && product?.piecesPerCarton) {
-                        unitMultiplier = Number(product.piecesPerCarton);
-                    } else if ((norm === 'bag' || norm === 'pk') && product?.piecesPerBag) {
-                        unitMultiplier = Number(product.piecesPerBag);
-                    } else if (product) {
-                        const converted = toBaseUnit(product, 1, item.unitName);
-                        if (converted > 0) unitMultiplier = converted;
-                    }
-                }
-
-                const baseQty = Number(item.quantity) * unitMultiplier;
-
-                return {
-                    ...item,
-                    baseQty,
-                    productUnitId: unit?.id ?? item.productUnitId ?? null,
-                    unitName: unit?.name ?? item.unitName ?? product?.unit ?? null,
-                };
-            });
-
-            const numTotal = Number(totalAmount);
-            if (isNaN(numTotal) || numTotal < 0) {
-                return res.status(400).json({ error: 'Invalid total amount' });
-            }
-            const numDiscount = Number(discountPercentage) || 0;
-            const numExchangeRate = exchangeRate ? Number(exchangeRate) : null;
-            const numPaidShiling = paidAmountShiling ? Number(paidAmountShiling) : null;
-            const requestedPaidAmount = Number(req.body.paidAmount);
-            const salePaidAmount = isLoan && Number.isFinite(requestedPaidAmount)
-                ? Math.min(Math.max(requestedPaidAmount, 0), numTotal)
-                : isLoan ? 0 : numTotal;
-            const loanAmount = Math.max(0, numTotal - salePaidAmount);
-
             const result = await prisma.$transaction(async (tx) => {
+                await assertBranch(tx, req.user, targetBranchId!);
+                // Lock in a stable order: price/conversion and stock are read in
+                // the same transaction so concurrent sales cannot oversell.
+                await tx.$queryRaw(Prisma.sql`SELECT id FROM "Product" WHERE id IN (${Prisma.join([...new Set<string>(productIds)].sort())}) ORDER BY id FOR UPDATE`);
+                const productsForConversion = await loadProductsForConversion(productIds, tx);
+                const normalizedItems = items.map((item: any) => {
+                    const product = productsForConversion.get(item.productId);
+                    assertProductBranch(product, activeBusinessId, targetBranchId!);
+                    const unit = resolveSaleUnit(product, item.productUnitId || item.unitName);
+                    const line = saleLine(unit, item.quantity, item.discountPercentage || 0);
+                    // A stale/offline client must refresh prices rather than silently
+                    // charging a different amount from the one shown to the customer.
+                    if (item.price != null && !line.price.eq(item.price)) throw new UnitConfigurationError('Unit price changed or is incorrect. Refresh the product and retry.');
+                    // Cost per BASE unit, snapshotted at sale time so a later
+                    // price edit cannot rewrite this sale's historical COGS.
+                    // A unit-level cost wins when set, else the product's own
+                    // per-base-unit cost applies.
+                    const unitCost = unit.costPrice === null || unit.costPrice === undefined
+                        ? null
+                        : unit.isBaseUnit
+                            ? new Decimal(String(unit.costPrice))
+                            : new Decimal(String(unit.costPrice)).div(new Decimal(unit.baseUnitQty || 1));
+                    const costPerBaseUnit = unitCost !== null && unitCost.isFinite()
+                        ? unitCost
+                        : new Decimal(product.costPrice || 0);
+                    return { ...item, price: line.price.toString(), unitSellingPrice: line.listPrice.toString(), discountPercentage: line.discountPercentage.toString(), baseQty: toBaseQuantity(product, unit, item.quantity).toString(), unitMultiplier: String(unit.baseUnitQty), quantityKind: unit.quantityKind, baseUnitName: product.units.find((u: any) => u.isBaseUnit).abbreviation, // A loose amount has no saved unit to point at: the column is a
+                        // foreign key to ProductUnit, so it stays empty for those.
+                        productUnitId: unit.isLoose ? null : unit.id, unitName: unit.name, costPerBaseUnit: costPerBaseUnit.toString() };
+                });
+                const discount = new Decimal(discountPercentage || 0);
+                if (!discount.isFinite() || discount.lt(0) || discount.gt(100)) throw new UnitConfigurationError('Discount must be between 0 and 100');
+                const computedTotal = normalizedItems.reduce((sum: Decimal, item: any) => sum.plus(new Decimal(item.price).times(item.quantity)), new Decimal(0)).times(new Decimal(1).minus(discount.div(100))).toDecimalPlaces(2);
+                if (totalAmount != null && !computedTotal.eq(totalAmount)) throw new UnitConfigurationError('Sale total does not match the configured unit prices. Refresh and retry.');
+                const numTotal = computedTotal.toNumber(), numDiscount = discount.toNumber();
+                const numExchangeRate = exchangeRate ? Number(exchangeRate) : null;
+                const numPaidShiling = numExchangeRate ? computedTotal.times(numExchangeRate).toNumber() : null;
+                const requestedPaidAmount = Number(req.body.paidAmount);
+                const salePaidAmount = isLoan && Number.isFinite(requestedPaidAmount) ? Math.min(Math.max(requestedPaidAmount,0),numTotal) : isLoan ? 0 : numTotal;
+                const loanAmount = computedTotal.minus(salePaidAmount).toNumber();
                 // Pre-fetch ALL the rows the rest of the transaction
                 // needs in one round trip each (Promise.all). Without
                 // this, a 5-item sale fires 15+ sequential queries
@@ -235,11 +226,12 @@ export class SaleController {
                         items: {
                             create: normalizedItems.map((item: any) => ({
                                 productId: item.productId,
-                                quantity: new Decimal(Number(item.quantity)),
-                                    baseQty: new Decimal(Number(item.baseQty)),
+                                quantity: new Decimal(item.quantity),
+                                    baseQty: new Decimal(item.baseQty),
                                     productUnitId: item.productUnitId,
                                     unitName: item.unitName,
-                                    price: new Decimal(Number(item.price)),
+                                    price: new Decimal(item.price),
+                                    unitMultiplier: item.unitMultiplier, quantityKind: item.quantityKind, baseUnitName: item.baseUnitName, unitSellingPrice: item.unitSellingPrice, discountPercentage: item.discountPercentage, costSnapshot: item.costPerBaseUnit,
                             })),
                         },
                     },
@@ -252,19 +244,30 @@ export class SaleController {
                     },
                 });
 
-                // 2. Pre-compute new stock values for every product.
+                // 2. Pre-compute new stock values for every product. The
+                //    conversion happens once, in base units: a kilogram and
+                //    half a kilogram are one and a half kilograms.
                 const baseQtyByProduct = normalizedItems.reduce((map: Map<string, Decimal>, item: any) => {
                     map.set(
                         item.productId,
-                        (map.get(item.productId) ?? new Decimal(0)).plus(new Decimal(Number(item.baseQty))),
+                        (map.get(item.productId) ?? new Decimal(0)).plus(new Decimal(item.baseQty)),
                     );
                     return map;
                 }, new Map<string, Decimal>());
-                const productNewStocks = Array.from(baseQtyByProduct.entries()).map(([productId, baseQty]) => {
-                    const oldStock = productStockMap.get(productId) ?? new Decimal(0);
-                    const newStock = oldStock.minus(baseQty);
-                    return { id: productId, oldStock, stockQuantity: newStock };
-                });
+                const productNewStocks = stockAfterSale(normalizedItems, productStockMap).map((change) => ({
+                    id: change.productId,
+                    oldStock: change.oldStock,
+                    stockQuantity: change.stockQuantity,
+                }));
+
+                // Do not create negative stock because concurrent POS requests
+                // observed the same stale quantity. This runs inside the sale
+                // transaction and validates the aggregated base-unit demand.
+                for (const stock of productNewStocks) {
+                    if (stock.stockQuantity.isNegative()) {
+                        throw new Error('Insufficient stock for one or more sale items');
+                    }
+                }
 
                 // 3. Decrement product.stockQuantity for every item in
                 //    ONE batch query. Skip the row if the new stock
@@ -286,10 +289,52 @@ export class SaleController {
                 //    level per item, then drop a single bulk row of
                 //    upserts.
                 if (targetBranchId) {
+                    // Consume dated lots first (FEFO). Undated legacy stock is
+                    // still sold normally after all tracked lots are consumed.
+                    // Expired lots are never eligible for sale.
+                    for (const [productId, requestedQty] of baseQtyByProduct.entries()) {
+                        let remaining = new Decimal(requestedQty);
+                        const allLots = await tx.inventoryLot.findMany({
+                            where: { productId, branchId: targetBranchId, remainingQuantity: { gt: 0 } },
+                            orderBy: [{ expirationDate: 'asc' }, { receivedAt: 'asc' }],
+                        });
+                        const lots = allLots.filter((lot) =>
+                            !lot.expirationDate || lot.expirationDate > new Date(),
+                        );
+                        // Product stock includes expired lots. Only the portion
+                        // not represented by any lot is legacy/undated stock.
+                        const totalLotQty = allLots.reduce(
+                            (sum, lot) => sum.plus(lot.remainingQuantity), new Decimal(0),
+                        );
+                        const branchStock = inventoryLevelMap.get(productId) ?? new Decimal(0);
+                        const untrackedStock = Decimal.max(0, branchStock.minus(totalLotQty));
+                        const saleableLotQty = lots.reduce(
+                            (sum, lot) => sum.plus(lot.remainingQuantity), new Decimal(0),
+                        );
+                        if (saleableLotQty.plus(untrackedStock).lt(requestedQty)) {
+                            throw new Error('Insufficient non-expired stock for one or more sale items');
+                        }
+                        for (const lot of lots) {
+                            if (remaining.lte(0)) break;
+                            const available = new Decimal(lot.remainingQuantity);
+                            const consumed = Decimal.min(available, remaining);
+                            await tx.inventoryLot.update({
+                                where: { id: lot.id },
+                                data: { remainingQuantity: available.minus(consumed) },
+                            });
+                            remaining = remaining.minus(consumed);
+                        }
+                    }
                     const invPayloads = Array.from(baseQtyByProduct.entries()).map(([productId, qty]) => {
                         const prev =
                             inventoryLevelMap.get(productId) ?? new Decimal(0);
                         const next = prev.minus(qty);
+                        // The branch owns its own stock: a sale here must not
+                        // push this branch below zero, even when the product
+                        // has stock somewhere else.
+                        if (next.isNegative()) {
+                            throw new Error('Insufficient stock in this branch for one or more sale items');
+                        }
                         inventoryLevelMap.set(productId, next);
                         return {
                             productId,
@@ -328,7 +373,7 @@ export class SaleController {
                             branchId: targetBranchId,
                             productId: p.productId,
                             type: 'SALE' as const,
-                            quantity: p.quantity,
+                            quantity: p.quantity.negated(),
                             oldStock: p.oldStock,
                             // `newStock` was just assigned above; pass
                             // the post-decrement value for the log.
@@ -400,6 +445,36 @@ export class SaleController {
                     }
                 }
 
+                // 8. Financial ledger — revenue, COGS relief and any down
+                //    payment. Posted inside the same transaction as the sale,
+                //    so stock and books can never disagree. A sale whose
+                //    financial account cannot be resolved is queued rather
+                //    than rejected: the till must keep working either way.
+                const posting = await postSale(tx, {
+                    businessId: activeBusinessId,
+                    branchId: targetBranchId,
+                    saleId: sale.id,
+                    totalAmount: new Decimal(numTotal),
+                    currency: paymentCurrency || 'USD',
+                    exchangeRate: numExchangeRate ? new Decimal(numExchangeRate) : undefined,
+                    isCredit: isLoan && loanAmount > 0,
+                    paymentMethod: mappedPaymentMethod,
+                    financialAccountId: (req.body.financialAccountId as string) || null,
+                    downPayment: new Decimal(salePaidAmount),
+                    costLines: normalizedItems.map((item: any) => ({
+                        costPerBaseUnit: item.costPerBaseUnit === null || item.costPerBaseUnit === undefined
+                            ? null
+                            : new Decimal(item.costPerBaseUnit),
+                        baseQty: new Decimal(item.baseQty),
+                    })),
+                    occurredAt: sale.createdAt,
+                    createdById: req.user.id,
+                });
+
+                if (posting.status === 'UNPOSTED') {
+                    console.warn(`Sale ${sale.id} not posted to the ledger: ${posting.reason}`);
+                }
+
                 return sale;
             }, {
                 timeout: 30_000,   // was 5 s; raise for multi-item carts
@@ -414,14 +489,14 @@ export class SaleController {
                 AuditAction.CREATE,
                 'SALE',
                 result.id,
-                `Created sale for $${numTotal} via ${rawMethod}`
+                `Created sale for ${result.totalAmount} via ${rawMethod}`
             );
 
             return res.status(201).json(result);
         } catch (error) {
             console.error('Create sale error details:', error);
-            return res.status(500).json({
-                error: 'Failed to create sale',
+            return res.status(error instanceof UnitConfigurationError ? 400 : 500).json({
+                error: error instanceof UnitConfigurationError ? error.message : 'Failed to create sale',
                 details: error instanceof Error ? error.message : String(error)
             });
         }
@@ -430,7 +505,7 @@ export class SaleController {
     static async getSales(req: AuthRequest, res: Response) {
         try {
             const { branchId } = req.query as { branchId?: string };
-            const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+            const businessId = req.user?.activeBusinessId;
 
             if (!businessId) {
                 return res.status(400).json({ error: 'No active business selected' });
@@ -486,6 +561,24 @@ export class SaleController {
                 return res.status(403).json({ error: 'Forbidden: Access denied to this sale' });
             }
 
+            // A sale that reached the ledger is a financial fact. Deleting it
+            // would leave the books holding revenue for goods that no longer
+            // exist, so it must be reversed instead (spec §9).
+            const posted = await prisma.journalEntry.findUnique({
+                where: {
+                    businessId_reference: {
+                        businessId: activeBusinessId,
+                        reference: `SALE-${sale.id}`,
+                    },
+                },
+                select: { id: true },
+            });
+            if (posted) {
+                return res.status(409).json({
+                    error: 'This sale is posted to the ledger and cannot be deleted. Refund it instead so revenue, stock and payments are reversed together.',
+                });
+            }
+
             await prisma.$transaction(async (tx) => {
                 // Restock inventory for each sale item
                 for (const item of sale.items) {
@@ -494,7 +587,8 @@ export class SaleController {
                             where: { productId_branchId: { productId: item.productId, branchId: sale.branchId } }
                         });
                         const oldStock = inventory ? inventory.stockQuantity : new Decimal(0);
-                        const newStock = oldStock.plus(item.quantity);
+                        const restockQty = item.baseQty ?? item.quantity;
+                        const newStock = oldStock.plus(restockQty);
 
                         await tx.inventoryLevel.upsert({
                             where: { productId_branchId: { productId: item.productId, branchId: sale.branchId } },
@@ -508,7 +602,7 @@ export class SaleController {
                                 branchId: sale.branchId,
                                 productId: item.productId,
                                 type: 'RETURN',
-                                quantity: item.quantity,
+                                quantity: restockQty,
                                 oldStock,
                                 newStock,
                                 reference: sale.id,
@@ -519,7 +613,8 @@ export class SaleController {
                         const product = await tx.product.findUnique({ where: { id: item.productId } });
                         if (product) {
                             const oldStock = new Decimal(product.stockQuantity);
-                            const newStock = oldStock.plus(item.quantity);
+                            const restockQty = item.baseQty ?? item.quantity;
+                            const newStock = oldStock.plus(restockQty);
                             await tx.product.update({
                                 where: { id: item.productId },
                                 data: { stockQuantity: newStock }
@@ -530,7 +625,7 @@ export class SaleController {
                                     businessId: activeBusinessId,
                                     productId: item.productId,
                                     type: 'RETURN',
-                                    quantity: item.quantity,
+                                    quantity: restockQty,
                                     oldStock,
                                     newStock,
                                     reference: sale.id,
@@ -577,7 +672,7 @@ export class SaleController {
             if (id.startsWith('#')) {
                 id = id.substring(1);
             }
-            const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+            const businessId = req.user?.activeBusinessId;
 
             if (!businessId) {
                 return res.status(400).json({ error: 'No active business selected' });

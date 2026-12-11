@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { AuditService } from '../services/auditService';
 import { AuditAction } from '@prisma/client';
+import { UnitController } from './unitController';
 
 export class BusinessController {
     // Create a new business (onboarding)
@@ -77,6 +78,13 @@ export class BusinessController {
                     where: { id: userId },
                     data: { activeBusinessId: business.id }
                 });
+
+                // No default-unit seeding here. The Units catalogue starts
+                // empty so each business can build exactly the units it
+                // actually needs (e.g. just "kg" + "bag" for a sugar
+                // business, or just "pcs" + "ctn" for a parts shop). The
+                // createProduct endpoint will surface a helpful error if
+                // the user picks a unit that doesn't exist yet.
 
                 return { business, mainBranch };
             });

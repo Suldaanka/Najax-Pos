@@ -25,8 +25,8 @@ export class SubscriptionController {
         return res.status(400).json({ error: 'No active business selected' });
       }
 
-      if (!plan || !interval || !phone || !gateway) {
-        return res.status(400).json({ error: 'plan, interval, phone, and gateway are required' });
+      if (!plan || !interval || !gateway) {
+        return res.status(400).json({ error: 'plan, interval, and gateway are required' });
       }
 
       const normalizedPlan = String(plan).trim().toUpperCase();
@@ -44,11 +44,10 @@ export class SubscriptionController {
         return res.status(400).json({ error: 'Unsupported payment gateway' });
       }
 
-      const account = String(phone).replace(/[^0-9]/g, '');
-      if (account.length < 7 || account.length > 15) {
-        return res.status(400).json({ error: 'Enter a valid mobile wallet phone number' });
-      }
-
+      const account = String(phone || '').replace(/[^0-9]/g, '');
+        if (account.length < 7 || account.length > 15) {
+          return res.status(400).json({ error: 'Enter a valid mobile wallet phone number' });
+        }
       // The server owns pricing so callers cannot activate a paid plan for a
       // manipulated amount. The UI receives the same values from /usage.
       const planLimits = PLAN_LIMITS[normalizedPlan];
@@ -89,7 +88,7 @@ export class SubscriptionController {
         const code = paymentCode(sifaloResponse.code);
         if (code === '601') {
           // Immediate success (unlikely for push, but possible)
-          await this.finalizeSubscription(subscription.id, businessId);
+          await SubscriptionController.finalizeSubscription(subscription.id, businessId);
           return res.json({ status: 'SUCCESS', message: 'Payment successful', subscriptionId: subscription.id });
         }
 
@@ -157,7 +156,7 @@ export class SubscriptionController {
       const code = paymentCode(verifyRes.code);
 
       if (status === 'success' || code === '601') {
-        await this.finalizeSubscription(subscription.id, subscription.businessId);
+        await SubscriptionController.finalizeSubscription(subscription.id, subscription.businessId);
         return res.json({ status: 'SUCCESS', message: 'Payment verified successfully' });
       }
 
@@ -181,20 +180,16 @@ export class SubscriptionController {
    * Helper to activate business subscription.
    */
   private static async finalizeSubscription(subscriptionId: string, businessId: string) {
-    const subscription = await prisma.subscription.update({
-      where: { id: subscriptionId },
-      data: { 
-        paymentStatus: PaymentStatus.SUCCESS,
-        status: 'ACTIVE'
-      }
-    });
-
-    await prisma.business.update({
-      where: { id: businessId },
-      data: {
-        subscriptionStatus: 'ACTIVE',
-        subscriptionExpiry: subscription.endDate
-      }
+    await prisma.$transaction(async tx => {
+      const existing = await tx.subscription.findFirst({ where: { id: subscriptionId, businessId } });
+      if (!existing) throw new Error('Subscription not found');
+      if (existing.paymentStatus === PaymentStatus.SUCCESS && existing.status === 'ACTIVE') return;
+      const duration = existing.endDate.getTime() - existing.startDate.getTime();
+      const startDate = new Date();
+      const endDate = new Date(startDate.getTime() + duration);
+      await tx.subscription.updateMany({ where: { businessId, status: 'ACTIVE' }, data: { status: 'INACTIVE' } });
+      await tx.subscription.update({ where: { id: subscriptionId }, data: { paymentStatus: PaymentStatus.SUCCESS, status: 'ACTIVE', startDate, endDate } });
+      await tx.business.update({ where: { id: businessId }, data: { subscriptionStatus: 'ACTIVE', subscriptionExpiry: endDate } });
     });
   }
 
@@ -246,36 +241,12 @@ export class SubscriptionController {
       const businessId = req.user?.activeBusinessId;
       if (!businessId) return res.status(400).json({ error: 'No active business' });
 
-      const { plan, interval } = req.body;
-      const normalizedPlan = (plan || 'FREE').toUpperCase();
-
-      const days = interval === 'yearly' ? 365 : 30;
-      const endDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-
-      const subscription = await prisma.subscription.create({
-        data: {
-          businessId,
-          plan: normalizedPlan,
-          amount: normalizedPlan === 'FREE' ? 0 : (normalizedPlan === 'BUSINESS' ? (interval === 'yearly' ? 100 : 10) : (interval === 'yearly' ? 200 : 20)),
-          status: 'ACTIVE',
-          paymentStatus: PaymentStatus.SUCCESS,
-          startDate: new Date(),
-          endDate,
-        },
+      if (String(req.body.plan).toUpperCase() !== 'FREE') return res.status(400).json({ error: 'Paid plans require a verified payment. Use the payment checkout.' });
+      await prisma.$transaction(async tx => {
+        await tx.subscription.updateMany({ where: { businessId, status: 'ACTIVE' }, data: { status: 'INACTIVE' } });
+        await tx.business.update({ where: { id: businessId }, data: { subscriptionStatus: 'ACTIVE', subscriptionExpiry: null } });
       });
-
-      await prisma.business.update({
-        where: { id: businessId },
-        data: {
-          subscriptionStatus: 'ACTIVE',
-          subscriptionExpiry: endDate,
-        },
-      });
-
-      res.json({
-        message: `Successfully switched to ${normalizedPlan} plan!`,
-        subscription,
-      });
+      res.json({ message: 'Switched to Free. Business data is stored on this device.' });
     } catch (error: any) {
       console.error('Change plan error:', error);
       res.status(500).json({ error: 'Internal server error', details: error.message });
