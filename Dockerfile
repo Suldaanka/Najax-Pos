@@ -9,6 +9,7 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 COPY prisma ./prisma/
+COPY packages/shared ./packages/shared/
 
 # Install all dependencies (including devDependencies needed for build)
 RUN npm install --workspaces=false
@@ -34,6 +35,7 @@ ENV NODE_ENV=production
 # Copy package files and prisma schema
 COPY package*.json ./
 COPY prisma ./prisma/
+COPY packages/shared ./packages/shared/
 
 # Install only production dependencies
 RUN npm install --omit=dev --workspaces=false
