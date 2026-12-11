@@ -34,6 +34,8 @@ ENV NODE_ENV=production
 # Copy package files and prisma schema
 COPY package*.json ./
 COPY prisma ./prisma/
+# Local workspace dependency (file:./packages/shared) must exist before install
+COPY packages ./packages/
 
 # Install only production dependencies
 RUN npm install --omit=dev --workspaces=false
