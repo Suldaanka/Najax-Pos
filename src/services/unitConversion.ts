@@ -1,26 +1,35 @@
 import { prisma } from '../lib/prisma';
 import Decimal from 'decimal.js';
-import { quantityToBase, resolveProductUnit, resolveReceivingUnit, resolveSaleUnit as resolveSaleUnitShared, validateQuantity, formatStockBreakdown, looseUnit, toBaseQuantity, UnitConfigurationError, ProductPolicy } from '@najax/shared/unit-policy';
+import { quantityToBase, resolveProductUnit, validateQuantity, formatStockBreakdown, looseUnit, toBaseQuantity, purchaseUnitRow, ProductPolicy } from '@najax/shared/unit-policy';
 export type ProductForConversion = ProductPolicy & { id: string; businessId?: string; branchId?: string | null; baseUnit?: string | null };
 // A line may name one of the product's own selling units, or a loose amount
 // typed at the till — 1.5 kg of sugar, 750 ml of oil.
 export function resolveSaleUnit(product: ProductForConversion, key?: string | null) {
-    // A product whose units need attention is not sellable at all — not even
-    // loose. The guard exists so the shopkeeper fixes the setup first.
-    if (product.unitConfigIssue) {
-        throw new UnitConfigurationError(`Review the units of ${product.name || 'this product'} before selling it`);
+    try {
+        return resolveProductUnit(product, key);
+    } catch (error) {
+        try {
+            return looseUnit(product, String(key || ''));
+        } catch {
+            throw error;
+        }
     }
-    return resolveSaleUnitShared(product, key);
 }
 export function toBaseUnit(product: ProductForConversion, quantity: number | string, unitName?: string | null): number { return quantityToBase(product, quantity, unitName).toNumber(); }
 export const addBaseQty = toBaseUnit;
 export function fromBaseUnit(product: ProductForConversion, quantity: number | string, unitName?: string | null): number { return new Decimal(quantity).div(resolveProductUnit(product, unitName).baseUnitQty).toNumber(); }
 export function findUnit(product: ProductForConversion, unitName?: string | null) { return resolveProductUnit(product, unitName); }
 // The unit stock is received in — a sack of 50 kg — is not a selling unit,
-// but goods can be received in it. The shared policy knows about both, so
-// the frontend and the server resolve the same carton the same way.
+// but goods can be received in it.
 export function findReceivingUnit(product: ProductForConversion, key?: string | null) {
-    return resolveReceivingUnit(product, key);
+    try {
+        return resolveProductUnit(product, key);
+    } catch (error) {
+        const purchase = purchaseUnitRow(product as any);
+        const requested = String(key || '').trim().toLowerCase();
+        if (purchase && (requested === purchase.name.toLowerCase() || requested === String(purchase.abbreviation || '').toLowerCase())) return purchase;
+        throw error;
+    }
 }
 // Stock reads the way a shopkeeper says it: "2 sacks + 14.5 kg".
 export function formatBaseStock(product: ProductForConversion, baseQty: number | string): string {

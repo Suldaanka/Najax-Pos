@@ -80,9 +80,7 @@ export class HeldCartController {
             await assertBranch(prisma,req.user,body.branchId!);
             if(body.customerId && !await prisma.customer.findFirst({where:{id:body.customerId,businessId:user.activeBusinessId}})) throw Error('Customer does not belong to this business');
             const productMap=await loadProductsForConversion(body.items.map(i=>i.productId));
-            const itemsWithBaseQty=body.items.map(i=>{const p=productMap.get(i.productId);assertProductBranch(p,user.activeBusinessId!,body.branchId!);const u=resolveSaleUnit(p,i.productUnitId||i.unitName);const baseQty=toBaseQuantity(p,u,i.quantity);if(!configuredPrice(u).eq(i.unitPrice))throw Error('Unit price changed; refresh the product');return {item:{...i,// A loose amount has no saved unit to point at: the column is a
-                // foreign key to ProductUnit, so it stays empty for those.
-                productUnitId:u.isLoose?null:u.id,unitName:u.name,productName:p.name},baseQty,unitMultiplier:u.baseUnitQty,quantityKind:u.quantityKind,baseUnitName:p.units.find((b:any)=>b.isBaseUnit).abbreviation};});
+            const itemsWithBaseQty=body.items.map(i=>{const p=productMap.get(i.productId);assertProductBranch(p,user.activeBusinessId!,body.branchId!);const u=resolveSaleUnit(p,i.productUnitId||i.unitName);const baseQty=toBaseQuantity(p,u,i.quantity);if(!configuredPrice(u).eq(i.unitPrice))throw Error('Unit price changed; refresh the product');return {item:{...i,productUnitId:u.id,unitName:u.name,productName:p.name},baseQty,unitMultiplier:u.baseUnitQty,quantityKind:u.quantityKind,baseUnitName:p.units.find((b:any)=>b.isBaseUnit).abbreviation};});
             const total=itemsWithBaseQty.reduce((sum,i)=>sum.plus(new Decimal(i.item.unitPrice).times(i.item.quantity)),new Decimal(0)).toDecimalPlaces(2);
             const cart = await prisma.heldCart.create({
                 data: {

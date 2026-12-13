@@ -12,7 +12,7 @@ import {
     getProductInventory,
 } from '../controllers/productController';
 
-import { checkAuth, checkRole } from '../middlewares/authMiddleware';
+import { checkAuth, checkPermission } from '../middlewares/authMiddleware';
 
 const router = Router();
 
@@ -23,10 +23,10 @@ router.get('/:id/inventory', checkAuth, getProductInventory);
 router.get('/shared-catalog', checkAuth, getSharedCatalog);
 router.get('/:id', checkAuth, getProductById);
 router.get('/', checkAuth, getProducts);
-router.post('/import-shared', checkAuth, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), importSharedProduct);
-router.post('/', checkAuth, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), createProduct);
-router.put('/:id', checkAuth, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), updateProduct);
-router.patch('/:id/adjust-stock', checkAuth, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), adjustStock);
-router.delete('/:id', checkAuth, checkRole(['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER']), deleteProduct);
+router.post('/import-shared', checkAuth, checkPermission('products.write'), importSharedProduct);
+router.post('/', checkAuth, checkPermission('products.write'), createProduct);
+router.put('/:id', checkAuth, checkPermission('products.write'), updateProduct);
+router.patch('/:id/adjust-stock', checkAuth, checkPermission('products.write'), adjustStock);
+router.delete('/:id', checkAuth, checkPermission('products.write'), deleteProduct);
 
 export default router;

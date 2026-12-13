@@ -947,6 +947,7 @@ export async function postExpense(
     businessId: string;
     branchId?: string | null;
     expenseId: string;
+    reference?: string;
     amount: Decimal;
     currency: string;
     exchangeRate?: Decimal;
@@ -957,7 +958,7 @@ export async function postExpense(
     createdById?: string | null;
   },
 ): Promise<PostingOutcome> {
-  const reference = `EXP-${input.expenseId}`;
+  const reference = input.reference ?? `EXP-${input.expenseId}`;
   if (await alreadyPosted(tx, input.businessId, reference)) return ALREADY_POSTED;
 
   let accountId: string | null = null;

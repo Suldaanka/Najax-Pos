@@ -6,7 +6,7 @@ import { Prisma, AuditAction } from '@prisma/client';
 import { AuditService } from '../services/auditService';
 import { loadProductsForConversion, findUnit, resolveSaleUnit } from '../services/unitConversion';
 
-import { resolveProductUnit, quantityToBase, toBaseQuantity, saleLine, stockAfterSale, UnitConfigurationError } from '@najax/shared/unit-policy';
+import { resolveProductUnit, quantityToBase, toBaseQuantity, saleLine, UnitConfigurationError } from '@najax/shared/unit-policy';
 import { assertBranch, assertProductBranch } from '../services/unitScope';
 import { postSale } from '../services/financialPosting';
 
@@ -156,9 +156,7 @@ export class SaleController {
                     const costPerBaseUnit = unitCost !== null && unitCost.isFinite()
                         ? unitCost
                         : new Decimal(product.costPrice || 0);
-                    return { ...item, price: line.price.toString(), unitSellingPrice: line.listPrice.toString(), discountPercentage: line.discountPercentage.toString(), baseQty: toBaseQuantity(product, unit, item.quantity).toString(), unitMultiplier: String(unit.baseUnitQty), quantityKind: unit.quantityKind, baseUnitName: product.units.find((u: any) => u.isBaseUnit).abbreviation, // A loose amount has no saved unit to point at: the column is a
-                        // foreign key to ProductUnit, so it stays empty for those.
-                        productUnitId: unit.isLoose ? null : unit.id, unitName: unit.name, costPerBaseUnit: costPerBaseUnit.toString() };
+                    return { ...item, price: line.price.toString(), unitSellingPrice: line.listPrice.toString(), discountPercentage: line.discountPercentage.toString(), baseQty: toBaseQuantity(product, unit, item.quantity).toString(), unitMultiplier: String(unit.baseUnitQty), quantityKind: unit.quantityKind, baseUnitName: product.units.find((u: any) => u.isBaseUnit).abbreviation, productUnitId: unit.id, unitName: unit.name, costPerBaseUnit: costPerBaseUnit.toString() };
                 });
                 const discount = new Decimal(discountPercentage || 0);
                 if (!discount.isFinite() || discount.lt(0) || discount.gt(100)) throw new UnitConfigurationError('Discount must be between 0 and 100');
@@ -244,9 +242,7 @@ export class SaleController {
                     },
                 });
 
-                // 2. Pre-compute new stock values for every product. The
-                //    conversion happens once, in base units: a kilogram and
-                //    half a kilogram are one and a half kilograms.
+                // 2. Pre-compute new stock values for every product.
                 const baseQtyByProduct = normalizedItems.reduce((map: Map<string, Decimal>, item: any) => {
                     map.set(
                         item.productId,
@@ -254,11 +250,11 @@ export class SaleController {
                     );
                     return map;
                 }, new Map<string, Decimal>());
-                const productNewStocks = stockAfterSale(normalizedItems, productStockMap).map((change) => ({
-                    id: change.productId,
-                    oldStock: change.oldStock,
-                    stockQuantity: change.stockQuantity,
-                }));
+                const productNewStocks = Array.from(baseQtyByProduct.entries()).map(([productId, baseQty]) => {
+                    const oldStock = productStockMap.get(productId) ?? new Decimal(0);
+                    const newStock = oldStock.minus(baseQty);
+                    return { id: productId, oldStock, stockQuantity: newStock };
+                });
 
                 // Do not create negative stock because concurrent POS requests
                 // observed the same stale quantity. This runs inside the sale
@@ -329,12 +325,6 @@ export class SaleController {
                         const prev =
                             inventoryLevelMap.get(productId) ?? new Decimal(0);
                         const next = prev.minus(qty);
-                        // The branch owns its own stock: a sale here must not
-                        // push this branch below zero, even when the product
-                        // has stock somewhere else.
-                        if (next.isNegative()) {
-                            throw new Error('Insufficient stock in this branch for one or more sale items');
-                        }
                         inventoryLevelMap.set(productId, next);
                         return {
                             productId,

@@ -2,12 +2,15 @@ import { Router } from 'express';
 import { checkAuth } from '../middlewares/authMiddleware';
 import { prisma } from '../lib/prisma';
 import { SubscriptionService } from '../services/subscriptionService';
+import { seesAllBranches } from '@najax/shared/permissions';
 const router=Router();
 router.get('/bootstrap',checkAuth,async(req:any,res)=>{
     try {
         const user=req.user,businessId=user.activeBusinessId;
         if(!businessId)return res.status(400).json({error:'Select a business first'});
-        const admin=['OWNER','MANAGER','PLATFORM_ADMIN'].includes(user.role);
+        // The roles that work across every branch. Everyone else gets the
+        // records of their own branch, on the device and in the database.
+        const admin=seesAllBranches(user.role);
         const scope={businessId,...(!admin?{branchId:user.memberBranchId||'__none__'}:{})};
         const [usage,branches,products,units,categories,customers,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates]=await Promise.all([
             SubscriptionService.getUsage(businessId),prisma.branch.findMany({where:{businessId,...(!admin?{id:user.memberBranchId||'__none__'}:{})}}),

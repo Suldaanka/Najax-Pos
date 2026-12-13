@@ -9,7 +9,8 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 COPY prisma ./prisma/
-COPY packages/shared ./packages/shared/
+# The shared package lives in this repository so the server can install it.
+COPY packages ./packages/
 
 # Install all dependencies (including devDependencies needed for build)
 RUN npm install --workspaces=false
@@ -19,7 +20,7 @@ COPY . .
 
 # Generate Prisma client and build TypeScript
 ENV DATABASE_URL="postgresql://dummy:dummy@localhost:5432/dummy"
-RUN npm run build
+RUN npx prisma generate && npm run build
 
 # ---------------------------------------
 # Stage 2: Production Stage
@@ -35,7 +36,8 @@ ENV NODE_ENV=production
 # Copy package files and prisma schema
 COPY package*.json ./
 COPY prisma ./prisma/
-COPY packages/shared ./packages/shared/
+# The shared package lives in this repository so the server can install it.
+COPY packages ./packages/
 
 # Install only production dependencies
 RUN npm install --omit=dev --workspaces=false

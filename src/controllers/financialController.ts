@@ -255,6 +255,95 @@ export class FinancialController {
     }
   }
 
+  static async adjustAccountBalance(req: AuthRequest, res: Response) {
+    try {
+      const businessId = req.user?.activeBusinessId as string | undefined;
+      if (!businessId) throw new FinancialError("No active business selected", 401);
+
+      const accountId = typeof req.body.accountId === "string" ? req.body.accountId : "";
+      const direction = String(req.body.direction ?? "").toUpperCase();
+      const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+      const amount = parseMoney(req.body.amount, "Adjustment amount");
+      if (!accountId) throw new FinancialError("Select a financial account");
+      if (direction !== "ADD" && direction !== "REMOVE") throw new FinancialError("Choose whether to add or remove balance");
+      if (amount.lte(0)) throw new FinancialError("Adjustment amount must be greater than zero");
+      if (!reason) throw new FinancialError("A reason is required for the balance adjustment");
+
+      const account = await prisma.financialAccount.findFirst({ where: { id: accountId, businessId } });
+      if (!account) throw new FinancialError("Financial account not found in this business", 404);
+      const scope = await getFinancialScope(req, account.branchId ?? undefined);
+      if (scope.branchIds && account.branchId && !scope.branchIds.includes(account.branchId)) {
+        throw new FinancialError("You do not have access to this account's branch", 403);
+      }
+      if (!account.isActive) throw new FinancialError("This financial account is inactive");
+      const currency = account.currency.toUpperCase();
+
+      const result = await prisma.$transaction(async (tx) => {
+        const conversion = await getBaseAmount(tx, businessId, currency, amount);
+        const ledgerIds = await resolveLedgerIds(tx, businessId, [LEDGER.OPENING_BALANCE_EQUITY]);
+        const equityId = ledgerIds.get(LEDGER.OPENING_BALANCE_EQUITY)!;
+        const add = direction === "ADD";
+        const signedAmount = add ? amount : amount.negated();
+        const adjustment = await tx.financialAdjustment.create({
+          data: {
+            businessId,
+            branchId: account.branchId,
+            accountId: account.id,
+            amount: signedAmount.toFixed(),
+            currency,
+            baseAmount: conversion.baseAmount.toFixed(),
+            reason,
+            createdById: req.user!.id,
+          },
+        });
+        const entry = await postJournalEntry(tx, {
+          businessId,
+          branchId: account.branchId,
+          reference: `ADJ-${adjustment.id.slice(-6).toUpperCase()}`,
+          source: "ADJUSTMENT",
+          description: reason,
+          createdById: req.user!.id,
+          lines: [
+            {
+              accountId: account.id,
+              direction: add ? "DEBIT" : "CREDIT",
+              amount,
+              currency,
+              baseAmount: conversion.baseAmount,
+              baseCurrency: "USD",
+              exchangeRate: conversion.exchangeRate,
+              description: reason,
+            },
+            {
+              ledgerAccountId: equityId,
+              direction: add ? "CREDIT" : "DEBIT",
+              amount: conversion.baseAmount,
+              currency: "USD",
+              baseAmount: conversion.baseAmount,
+              baseCurrency: "USD",
+              exchangeRate: new Decimal(1),
+              description: "Balance adjustment",
+            },
+          ],
+        });
+        await tx.financialAdjustment.update({ where: { id: adjustment.id }, data: { journalEntryId: entry.id } });
+        return tx.financialAccount.findUniqueOrThrow({
+          where: { id: account.id },
+          select: { id: true, name: true, currency: true, currentBalance: true },
+        });
+      }, { timeout: 20_000, maxWait: 10_000 });
+
+      await AuditService.logAction(businessId, req.user.id, AuditAction.UPDATE, "FINANCIAL_ACCOUNT", account.id, {
+        adjustment: direction,
+        amount: amount.toFixed(),
+        currency,
+        reason,
+      });
+      return res.status(201).json({ account: result });
+    } catch (error) {
+      return reportError(res, error, "Adjust financial account balance error");
+    }
+  }
   static async getTransactions(req: AuthRequest, res: Response) {
     try {
       const rawBranchId = String(req.query.branchId ?? "");

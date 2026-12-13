@@ -18,9 +18,8 @@ export class SubscriptionService {
       where: { id: businessId },
       include: {
         subscriptions: {
-          where: { status: 'ACTIVE', paymentStatus: 'SUCCESS' },
           orderBy: { createdAt: 'desc' },
-          take: 1,
+          take: 5,
         },
       },
     });
@@ -35,8 +34,16 @@ export class SubscriptionService {
       };
     }
 
-    const activeSub = business.subscriptions[0];
-    const expiry = activeSub && activeSub.plan !== 'FREE' ? activeSub.endDate : null;
+    // A payment that went through is a payment, whichever row it sits on.
+    // The newest paid row says what the business bought.
+    const paid = business.subscriptions.find(s => s.plan !== 'FREE' && s.paymentStatus === 'SUCCESS');
+    // Switching back to Free deactivates the paid row. A paid row that is no
+    // longer active means the plan was cancelled, not that it was bought.
+    const activePaid = business.subscriptions.find(
+      s => s.plan !== 'FREE' && s.paymentStatus === 'SUCCESS' && s.status === 'ACTIVE',
+    );
+    const cancelled = !!paid && !activePaid;
+    const expiry = paid ? paid.endDate : null;
     let daysRemaining = 0;
     if (expiry) {
       const diffMs = new Date(expiry).getTime() - Date.now();
@@ -45,7 +52,7 @@ export class SubscriptionService {
 
     // Determine plan key — supports the 4-tier enum (FREE / BASIC / MIDDLE / PREMIUM)
     // as well as legacy string values for safety during the rollout.
-    const rawPlan = String(activeSub?.plan || 'FREE').toUpperCase();
+    const rawPlan = String(paid?.plan || 'FREE').toUpperCase();
     let planKey: keyof typeof PLAN_LIMITS = 'FREE';
     if (rawPlan === 'PREMIUM' || rawPlan === 'ENTERPRISE') {
       planKey = 'PREMIUM';
@@ -58,17 +65,44 @@ export class SubscriptionService {
     }
 
     // If subscription is expired, treat as FREE or INACTIVE
-    const isExpired = expiry && new Date(expiry).getTime() < Date.now();
-    const status = isExpired ? 'EXPIRED' : business.subscriptionStatus || 'ACTIVE';
+    const isExpired = !!expiry && new Date(expiry).getTime() < Date.now();
+    const status = !paid
+      ? business.subscriptionStatus || 'ACTIVE'
+      : cancelled
+        ? 'INACTIVE'
+        : isExpired
+          ? 'EXPIRED'
+          : 'ACTIVE';
 
-    const isTrial = !!activeSub && activeSub.plan !== 'FREE' && Number(activeSub.amount) === 0;
+    const isTrial = !!paid && Number(paid.amount) === 0;
 
     return {
-      plan: isExpired ? PLAN_LIMITS.FREE : PLAN_LIMITS[planKey] || PLAN_LIMITS.FREE,
+      plan: !paid || cancelled || isExpired ? PLAN_LIMITS.FREE : PLAN_LIMITS[planKey] || PLAN_LIMITS.FREE,
       status,
       expiryDate: expiry,
       isTrial,
       daysRemaining,
+    };
+  }
+
+  /**
+   * A payment that was started but never confirmed.
+   *
+   * The row stays pending until the payment is confirmed with the gateway.
+   * If the app closed before that happened, the business paid for a plan the
+   * server has not switched on yet — this is how the app finds it again.
+   */
+  static async getPendingSubscription(businessId: string) {
+    const pending = await prisma.subscription.findFirst({
+      where: { businessId, plan: { not: 'FREE' }, paymentStatus: 'PENDING' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!pending) return null;
+    return {
+      id: pending.id,
+      plan: pending.plan,
+      amount: Number(pending.amount),
+      createdAt: pending.createdAt,
     };
   }
 
@@ -117,6 +151,9 @@ export class SubscriptionService {
       },
       storageMode: plan.name === 'FREE' ? 'LOCAL' : 'CLOUD',
       cloudStorage: plan.name !== 'FREE' && status === 'ACTIVE',
+      // A payment that was started but never confirmed. The app shows it and
+      // finishes it, instead of leaving the business on the free plan.
+      pendingSubscription: await this.getPendingSubscription(businessId),
       features: plan.features,
       pricing: {
         free: PLAN_LIMITS.FREE,

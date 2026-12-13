@@ -26,6 +26,10 @@
       "types": "./local-store.d.ts",
       "default": "./local-store.js"
     },
+    "./permissions": {
+      "types": "./permissions.d.ts",
+      "default": "./permissions.js"
+    },
     "./offline-client": {
       "types": "./offline-client.d.ts",
       "default": "./offline-client.js"

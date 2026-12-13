@@ -305,7 +305,7 @@ export async function postJournalEntry(
     const nextBalance = new Decimal(account.currentBalance.toString()).plus(delta);
     await tx.financialAccount.update({
       where: { id },
-      data: { currentBalance: nextBalance.toFixed() },
+      data: { currentBalance: { increment: delta.toFixed() } },
     });
   }
 

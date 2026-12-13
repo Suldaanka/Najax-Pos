@@ -234,6 +234,25 @@ export class SubscriptionController {
   }
 
   /**
+   * The payment that was started but never confirmed.
+   *
+   * The app calls this so it can finish confirming a payment it started
+   * before — otherwise the business paid for a plan the server never
+   * switched on, and kept storing its records on the phone.
+   */
+  static async getPending(req: any, res: Response) {
+    try {
+      const businessId = req.user?.activeBusinessId;
+      if (!businessId) return res.status(400).json({ error: 'No active business' });
+      const pending = await SubscriptionService.getPendingSubscription(businessId);
+      res.json(pending);
+    } catch (error: any) {
+      console.error('Get pending subscription error:', error);
+      res.status(500).json({ error: 'Internal server error', details: error.message });
+    }
+  }
+
+  /**
    * Change plan or switch to Free/Business/Pro directly.
    */
   static async changePlan(req: any, res: Response) {

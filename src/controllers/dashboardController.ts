@@ -18,19 +18,15 @@ export class DashboardController {
             const range = dashboardRange(req.query.from as string, req.query.to as string);
             const scope = { businessId, ...(branchId ? { branchId } : {}) };
             const date = { gte: range.start, lte: range.end };
-            const [sales,expenses,refunds,products,loans,customers,purchases] = await Promise.all([
+            const [sales,expenses,refunds,products,loans,customers] = await Promise.all([
                 prisma.sale.findMany({where:{...scope,createdAt:date},include:{items:true,customer:true}}),
                 prisma.expense.findMany({where:{...scope,date}}),
                 prisma.refund.findMany({where:{...scope,createdAt:date}}),
                 prisma.product.findMany({where:scope,include:{images:true,units:true}}),
                 prisma.loan.findMany({where:{...scope,status:{in:['PENDING','PARTIAL']}}}),
                 prisma.customer.findMany({where:scope,select:{id:true}}),
-                // What the shop paid for the stock it is holding. Kept apart
-                // from expenses: this is money that became inventory, not
-                // money that was spent on running the business.
-                prisma.purchase.findMany({where:{...scope,date}}),
             ]);
-            return res.json(buildDashboard({sales,expenses,refunds,products:products.map(withProductImageAlias),loans,customers,purchases},range));
+            return res.json(buildDashboard({sales,expenses,refunds,products:products.map(withProductImageAlias),loans,customers},range));
         } catch(error:any) {
             return res.status(400).json({error:'Could not load dashboard',details:error.message});
         }

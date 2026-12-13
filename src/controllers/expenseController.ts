@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import Decimal from 'decimal.js';
+import crypto from 'node:crypto';
+import { postJournalEntry } from '../services/financialLedger';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { AuditService } from '../services/auditService';
@@ -120,37 +122,90 @@ export const createExpense = async (req: AuthRequest, res: Response) => {
 export const updateExpense = async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params as { id: string };
-        const { amount, description, category, date } = req.body;
         const businessId = req.user?.activeBusinessId;
-        if (!businessId) {
-            return res.status(400).json({ error: 'No active business selected' });
-        }
+        const userId = req.user?.id;
+        if (!businessId || !userId) return res.status(400).json({ error: 'No active business selected' });
 
-        // Scoped by business so one tenant can never edit another's expense
-        // by guessing an id.
-        const expense = await prisma.expense.update({
-            where: { id, businessId },
-            data: {
-                amount,
-                description,
-                category,
-                date: date ? new Date(date) : undefined,
-            },
-        });
+        const updated = await prisma.$transaction(async (tx) => {
+            const previous = await tx.expense.findFirst({ where: { id, businessId } });
+            if (!previous) throw Object.assign(new Error('Expense not found'), { status: 404 });
+
+            const oldEntry = await tx.journalEntry.findUnique({
+                where: { businessId_reference: { businessId, reference: `EXP-${id}` } },
+                include: { lines: true },
+            });
+            const nonce = crypto.randomUUID();
+            if (oldEntry) {
+                await postJournalEntry(tx, {
+                    businessId,
+                    branchId: oldEntry.branchId,
+                    reference: `EXP-REV-${id.slice(-6)}-${nonce.slice(0, 8)}`,
+                    source: 'ADJUSTMENT',
+                    description: 'Reverse previous expense before editing',
+                    createdById: userId,
+                    lines: oldEntry.lines.map((line) => ({
+                        ...(line.accountId ? { accountId: line.accountId } : { ledgerAccountId: line.ledgerAccountId! }),
+                        direction: line.direction === 'DEBIT' ? 'CREDIT' : 'DEBIT',
+                        amount: new Decimal(line.amount.toString()),
+                        currency: line.currency,
+                        baseAmount: new Decimal(line.baseAmount.toString()),
+                        baseCurrency: line.baseCurrency,
+                        exchangeRate: line.exchangeRate ? new Decimal(line.exchangeRate.toString()) : undefined,
+                        description: 'Expense correction reversal',
+                    })),
+                });
+            }
+
+            const categoryId = typeof req.body.categoryId === 'string' ? req.body.categoryId : previous.categoryId;
+            let ledgerCode: string | null = null;
+            if (categoryId) {
+                const categoryRecord = await tx.expenseCategory.findFirst({
+                    where: { id: categoryId, businessId },
+                    select: { id: true, ledgerCode: true },
+                });
+                if (!categoryRecord) throw Object.assign(new Error('Expense category not found'), { status: 404 });
+                ledgerCode = categoryRecord.ledgerCode;
+            }
+            const accountId = typeof req.body.accountId === 'string' ? req.body.accountId : previous.financialAccountId;
+            const currency = String(req.body.currency || previous.currency || 'USD').toUpperCase();
+            const amount = req.body.amount === undefined ? previous.amount : new Decimal(String(req.body.amount));
+            if (!amount.isFinite() || amount.lte(0)) throw Object.assign(new Error('Expense amount must be greater than zero'), { status: 400 });
+            const description = typeof req.body.description === 'string' ? req.body.description : previous.description;
+            const category = typeof req.body.category === 'string' ? req.body.category : previous.category;
+            const date = req.body.date ? new Date(req.body.date) : previous.date;
+            const expense = await tx.expense.update({
+                where: { id },
+                data: { amount, description, category, categoryId, currency, financialAccountId: accountId, date },
+            });
+
+            const posting = await postExpense(tx, {
+                businessId,
+                branchId: expense.branchId,
+                expenseId: expense.id,
+                reference: oldEntry ? `EXP-EDIT-${id}-${nonce.slice(0, 8)}` : `EXP-${id}`,
+                amount: new Decimal(expense.amount.toString()),
+                currency: expense.currency,
+                financialAccountId: expense.financialAccountId,
+                ledgerCode,
+                occurredAt: expense.date,
+                createdById: userId,
+            });
+            if (posting.status === 'UNPOSTED') throw Object.assign(new Error(posting.reason), { status: 422 });
+            return expense;
+        }, { timeout: 30_000, maxWait: 10_000 });
 
         await AuditService.logAction(
-            expense.businessId,
-            (req as any).user.id,
+            businessId,
+            userId,
             AuditAction.UPDATE,
             'EXPENSE',
-            expense.id,
-            `Updated expense $${amount} for ${category || 'General'}`
+            updated.id,
+            `Updated expense ${updated.amount} for ${updated.category || 'General'}`
         );
-
-        res.json(expense);
-    } catch (error) {
+        res.json(updated);
+    } catch (error: any) {
         console.error('Update expense error:', error);
-        res.status(500).json({ error: 'Internal server error' });
+        res.status(error?.status || 500).json({ error: error?.message || 'Internal server error' });
     }
 };
 

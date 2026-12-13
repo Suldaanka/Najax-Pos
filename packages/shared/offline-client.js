@@ -6,20 +6,53 @@ function createOfflineClient({storage,remote,identity,makeId,notify=()=>{},isOnl
   async function load(ctx){let state=await storage.read(ctx.key);if(!state){const bootstrap=await remote('/offline/bootstrap','GET');if(bootstrap.scope.userId!==ctx.user.id||bootstrap.scope.businessId!==ctx.user.activeBusinessId)throw new Error('Business changed during setup');state=newState(bootstrap.scope);Object.assign(state.records,bootstrap.records);state.usage=bootstrap.usage;state.business=bootstrap.business;await storage.write(ctx.key,state,null);}return state;}
   async function save(ctx,state,revision){state.revision=(revision||0)+1;await storage.write(ctx.key,state,revision);notify({pending:state.outbox.length,error:state.syncError,storage:isCloud(state.usage)?'CLOUD':'LOCAL'});}
   function replaceIds(value,map){if(typeof value==='string')return map[value]||(value.startsWith('/')?value.split(/([/?&=])/).map(part=>map[part]||part).join(''):value);if(Array.isArray(value))return value.map(v=>replaceIds(v,map));if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,replaceIds(v,map)]));return value;}
-  function idMap(local,remote){const map={};function walk(a,b){if(!a||!b)return;if(a.id&&b.id&&a.id!==b.id)map[a.id]=b.id;for(const field of ['units','items'])if(Array.isArray(a[field])&&Array.isArray(b[field]))a[field].forEach((v,i)=>walk(v,field==='units'?b[field].find(u=>u.abbreviation===v.abbreviation):b[field][i]));}walk(local,remote?.sale||remote?.data||remote);return map;}
-  function cacheRecords(state,url,value){
+  // The record inside a response. Most writes answer with the record itself,
+  // some answer with it wrapped in an envelope.
+  function recordOf(value){if(!value||typeof value!=='object')return value;const wrapped=value.sale||value.data||value.record;if(wrapped&&!Array.isArray(wrapped)&&typeof wrapped==='object')return wrapped;return value;}
+  function idMap(local,remote){const map={};function walk(a,b){if(!a||!b)return;if(a.id&&b.id&&a.id!==b.id)map[a.id]=b.id;for(const field of ['units','items'])if(Array.isArray(a[field])&&Array.isArray(b[field]))a[field].forEach((v,i)=>walk(v,field==='units'?b[field].find(u=>u.abbreviation===v.abbreviation):b[field][i]));}walk(local,recordOf(remote));return map;}
+  // The table a URL writes into. `/inventory/purchases` and `/purchases` are
+  // the same table, they are just mounted under different routes.
+  function tableFor(url){
     const path=url.split('?')[0].split('/').filter(Boolean),table=path[0]==='inventory'?path[1]:path[0];
-    if(!tables.includes(table))return;
+    return tables.includes(table)?table:null;
+  }
+  function cacheRecords(state,url,value){
+    const table=tableFor(url);
+    if(!table)return;
     const rows=Array.isArray(value)?value:Array.isArray(value?.data)?value.data:value?.id?[value]:[];
     for(const row of rows){if(!row?.id||row.businessId&&row.businessId!==state.scope.businessId)continue;const index=state.records[table].findIndex(r=>r.id===row.id);if(index<0)state.records[table].push(clone(row));else state.records[table][index]=clone(row);}
   }
+  // Mirrors what the server stored back into the local copy: the record the
+  // database now holds replaces the one the device made up, and every id the
+  // device invented is replaced by the id the server gave it.
+  function applyServerWrite(state,url,localResult,serverResult,knownMap){
+    const table=tableFor(url);
+    if(!table||!state.records[table])return state;
+    const record=recordOf(serverResult);
+    const map=knownMap||idMap(localResult,record);
+    const next=replaceIds(state,map);
+    const localId=localResult&&localResult.id;
+    const serverId=(localId&&map[localId])||(record&&record.id);
+    if(!localId||!serverId||!record)return next;
+    const rows=next.records[table],index=rows.findIndex(r=>r.id===serverId);
+    if(index<0)rows.push(clone(record));else rows[index]=clone(record);
+    return next;
+  }
   async function syncState(ctx,state){
     const revision=state.revision;
-    // Never upload anything on a remembered Free plan. An explicit billing
-    // refresh after a verified upgrade enables replay of the local journal.
-    if(!isCloud(state.usage))return state;
+    // Refresh the plan before deciding whether queued business records can sync.
+    // A cached Free plan must not block data forever after a verified upgrade.
     try {
-      const usage=await remote('/subscriptions/usage','GET',undefined,{'x-najax-business':ctx.user.activeBusinessId});state.usage=usage;
+      let usage;
+      try {
+        usage=await remote('/subscriptions/usage','GET',undefined,{'x-najax-business':ctx.user.activeBusinessId});
+      } catch(error) {
+        // If the device is still offline and the cached plan is Free, keep the
+        // local queue intact and retry the plan check on the next sync.
+        if(!isCloud(state.usage))return state;
+        throw error;
+      }
+      state.usage=usage;
       if(!isCloud(usage)){await save(ctx,state,revision);return state;}
       while(state.outbox.length){const item=state.outbox[0];
         const result=await remote(item.url,item.method,item.body,{'x-najax-operation':item.id,'x-najax-business':ctx.user.activeBusinessId});
@@ -28,7 +61,8 @@ function createOfflineClient({storage,remote,identity,makeId,notify=()=>{},isOnl
           const products=await remote('/products?branchId=all','GET',undefined,{'x-najax-business':ctx.user.activeBusinessId});
           for(const local of state.records.products.filter(p=>p.sourceProductId)){const match=products.find(p=>p.sourceProductId===(map[local.sourceProductId]||local.sourceProductId)&&p.branchId===local.branchId);if(match)Object.assign(map,idMap(local,match));}
         }
-        state=replaceIds(state,map);state.outbox.shift();state.syncError=null;
+        state=applyServerWrite(state,item.url,item.result,result,map);
+        state.outbox.shift();state.syncError=null;
         await save(ctx,state,state.revision);
       }
     }catch(e){state.syncError=e.message;await save(ctx,state,state.revision);}
@@ -67,7 +101,29 @@ function createOfflineClient({storage,remote,identity,makeId,notify=()=>{},isOnl
       }
       // Domain validation happens on a copy; failure cannot partially deduct stock.
       const changed=clone(state), result=localRequest(changed,url,method,body,makeId);
-      changed.outbox.push({id:makeId(),url,method,body:clone(body||{}),result:clone(result),createdAt:new Date().toISOString()});
+      // One identifier for the whole operation. If the answer is lost on the
+      // way back, the replay carries the same identifier and the server
+      // answers with the result it already stored instead of doing it twice.
+      const operationId=makeId();
+      // A write may only go straight to the database when nothing is waiting
+      // to be sent. Otherwise it may name a record that is still queued, and
+      // the database has never heard of that id.
+      if(isCloud(state.usage)&&isOnline()&&!state.outbox.length){
+        // Online on a paid plan: the database is the source of truth, so the
+        // change goes there first and the device keeps a copy of the result.
+        try{
+          const serverResult=await remote(url,method,body,{'x-najax-operation':operationId,'x-najax-business':ctx.user.activeBusinessId});
+          const mirrored=applyServerWrite(changed,url,result,serverResult);
+          await save(ctx,mirrored,state.revision);
+          return serverResult;
+        }catch(e){
+          // The server refused the change, so say so now. Only a broken
+          // connection is worth keeping on the device.
+          if(e.status&&e.status<500)throw e;
+        }
+      }
+      // Offline, or the connection failed: record it here and send it later.
+      changed.outbox.push({id:operationId,url,method,body:clone(body||{}),result:clone(result),createdAt:new Date().toISOString()});
       await save(ctx,changed,state.revision);
       // Sync is separate from local completion: a network failure never loses a sale.
       return result;

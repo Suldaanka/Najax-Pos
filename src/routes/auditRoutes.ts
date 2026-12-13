@@ -1,10 +1,10 @@
 import { Router } from 'express';
 import { AuditController } from '../controllers/auditController';
-import { checkAuth, checkRole } from '../middlewares/authMiddleware';
+import { checkAuth, checkPermission } from '../middlewares/authMiddleware';
 
 const router = Router();
 
 // Only OWNERS can view the audit logs for their business
-router.get('/', checkAuth, checkRole(['OWNER']), AuditController.getLogs);
+router.get('/', checkAuth, checkPermission('audit.read'), AuditController.getLogs);
 
 export default router;

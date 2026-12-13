@@ -1,14 +1,14 @@
 import { Router } from 'express';
 import { getExpenses, createExpense, updateExpense, deleteExpense } from '../controllers/expenseController';
-import { checkAuth, checkRole } from '../middlewares/authMiddleware';
+import { checkAuth, checkPermission } from '../middlewares/authMiddleware';
 
 const router = Router();
 
 router.use(checkAuth);
 
 router.get('/', getExpenses);
-router.post('/', createExpense);
-router.put('/:id', checkRole(['OWNER']), updateExpense);
-router.delete('/:id', checkRole(['OWNER']), deleteExpense);
+router.post('/', checkPermission('expenses.write'), createExpense);
+router.put('/:id', checkPermission('expenses.update'), updateExpense);
+router.delete('/:id', checkPermission('expenses.delete'), deleteExpense);
 
 export default router;

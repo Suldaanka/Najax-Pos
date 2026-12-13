@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { prisma } from "../lib/prisma";
+import { can, deniedMessage } from "@najax/shared/permissions";
 
 export interface AuthRequest extends Request {
     user?: any;
@@ -154,6 +155,22 @@ export const checkRole = (roles: string[]) => {
     return (req: AuthRequest, res: Response, next: NextFunction) => {
         if (!req.user || !roles.includes(req.user.role)) {
             return res.status(403).json({ error: "Forbidden: Insufficient Permissions" });
+        }
+        next();
+    };
+};
+
+/**
+ * The same rules the mobile app checks before it records a change offline.
+ *
+ * The capability table lives in the shared package, so a write the server
+ * would refuse is refused on the device too — the phone never queues an
+ * operation that can only fail later.
+ */
+export const checkPermission = (capability: string) => {
+    return (req: AuthRequest, res: Response, next: NextFunction) => {
+        if (!req.user || !can(req.user.role, capability)) {
+            return res.status(403).json({ error: deniedMessage(req.user?.role, capability) });
         }
         next();
     };

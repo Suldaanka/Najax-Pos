@@ -4,6 +4,7 @@ const {measurementKind,baseUnitForKind,unitForCode,kindForUnitCode} = require('.
 const {buildDashboard,dashboardRange} = require('./dashboard');
 const {PLAN_LIMITS} = require('./plans');
 const {normalizeLoan} = require('./loan-history');
+const {can,capabilityFor,seesAllBranches,deniedMessage} = require('./permissions');
 const dec = value => new Decimal(value == null ? 0 : String(value));
 // A line may name one of the product's own units, or a loose amount typed at
 // the till — 1.5 kg of sugar, 750 ml of oil.
@@ -12,13 +13,26 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const tables = ['products','units','categories','customers','suppliers','expenses','expense-categories','recurring-expenses','sales','purchases','refunds','loans','stock-logs','held-carts','branches','stock-transfers','exchange-rates'];
 function newState(scope) { return {version:1,scope,records:Object.fromEntries(tables.map(t=>[t,[]])),outbox:[],cache:{},revision:0}; }
 function route(url) { const [path,query=''] = url.replace(/^\/api(?=\/)/,'').split('?');return {parts:path.split('/').filter(Boolean).map(decodeURIComponent),query:new URLSearchParams(query)}; }
-function isLocalRoute(url) { const {parts} = route(url); return tables.includes(parts[0]) || ['inventory','dashboard','upload'].includes(parts[0]); }
-function isCloud(usage, now=Date.now()) {return !!usage && usage.plan!=='FREE' && usage.status==='ACTIVE' && !!usage.expiryDate && new Date(usage.expiryDate).getTime()>now;}
+function isLocalRoute(url) { const {parts} = route(url); return tables.includes(parts[0]) || ['inventory','dashboard','upload','offline'].includes(parts[0]); }
+function isCloud(usage, now=Date.now()) {
+  if(!usage)return false;
+  // The server states the entitlement directly. Trust it — deriving it a second
+  // time here is how a business on a paid plan ended up keeping every record
+  // on the device instead of in the database.
+  if(typeof usage.cloudStorage==='boolean')return usage.cloudStorage;
+  if(typeof usage.storageMode==='string')return usage.storageMode==='CLOUD';
+  if(!usage.plan||usage.plan==='FREE')return false;
+  if(usage.status&&usage.status!=='ACTIVE')return false;
+  // A paid plan with no end date is still paid. The server owns the dates.
+  if(!usage.expiryDate)return true;
+  return new Date(usage.expiryDate).getTime()>now;
+}
 function localRequest(state, url, method='GET', input={}, makeId) {
   method=method.toUpperCase(); const data=clone(input||{}), {parts,query}=route(url), scope=state.scope;
   let table=parts[0], id=parts[1], action=parts[2];
   if(table==='inventory'){table=parts[1];id=parts[2];action=parts[3];}
-  const admin=['OWNER','MANAGER','PLATFORM_ADMIN'].includes(scope.role);
+  // The roles that see every branch. Everyone else works in their own branch.
+  const admin=seesAllBranches(scope.role);
   const branch = table==='loans' && query.get('allBranches')==='true' ? (admin ? 'all' : scope.memberBranchId) : data.branchId || query.get('branchId') || scope.activeBranchId || state.records.branches.find(b=>b.isMain)?.id || scope.memberBranchId;
   const businessId = scope.businessId;
   if (data.businessId && data.businessId!==businessId || query.get('businessId') && query.get('businessId')!==businessId) throw new Error('Business does not match the active workspace');
@@ -43,6 +57,10 @@ function localRequest(state, url, method='GET', input={}, makeId) {
   };
   if(method==='GET') {
     if(table==='dashboard')return buildDashboard(Object.fromEntries(['products','sales','expenses','refunds','loans','customers'].map(t=>[t,scoped(t)])),dashboardRange(query.get('from')||undefined,query.get('to')||undefined));
+    // The workspace snapshot. On a Free plan the records live on this device, so
+    // the bootstrap has to be answered from the local state instead of the
+    // server copy, otherwise the app would show an empty business.
+    if(table==='offline'&&id==='bootstrap')return {scope:clone(state.scope),usage:clone(state.usage),business:clone(state.business),records:clone(state.records)};
     if(!state.records[table])throw new Error('This page is not available offline');
     if(table==='products'&&id==='barcode'){const p=scoped('products').find(p=>p.barcode===action||p.units?.some(u=>u.barcode===action));if(!p)throw new Error('Barcode not found');return {...enrich(table,p),matchedUnit:p.units.find(u=>u.barcode===action)};}
     if(table==='products'&&id==='shared-catalog')return scoped('products',true).map(p=>enrich(table,p));
@@ -61,7 +79,11 @@ function localRequest(state, url, method='GET', input={}, makeId) {
     if(table==='loans'){if(query.get('customerId'))list=list.filter(l=>l.customerId===query.get('customerId'));if(query.get('status'))list=list.filter(l=>l.status===query.get('status'));const page=Math.max(1,Number(query.get('page')||1)),size=Math.min(100,Math.max(1,Number(query.get('pageSize')||20)));return {data:list.slice((page-1)*size,page*size),meta:{total:list.length,page,pageSize:size,totalPages:Math.ceil(list.length/size)}};}
     return list;
   }
-  if(!admin && !['sales','held-carts','customers'].includes(table))throw new Error('A manager must make this change');
+  // The same rules the server applies, from the shared matrix. A change the
+  // server would refuse is refused here too, so the device never queues an
+  // operation that can only fail later during a replay.
+  const capability=capabilityFor(table,method,action);
+  if(capability && !can(scope.role,capability))throw new Error(deniedMessage(scope.role,capability));
   const writeRow=(t,row)=>{const i=state.records[t].findIndex(r=>r.id===row.id);if(i<0)state.records[t].push(row);else state.records[t][i]=row;return enrich(t,row);};
   const move=(p,qty,type,ref,unit,quantity)=>{const after=dec(p.stockQuantity).plus(qty);if(after.lt(0))throw new Error('Insufficient stock for '+p.name);p.stockQuantity=after.toString();p.updatedAt=new Date().toISOString();state.records['stock-logs'].push({...stamp(),branchId:p.branchId,productId:p.id,quantity:String(qty),type,reference:ref,unitName:unit?.name,unitMultiplier:unit?.baseUnitQty,selectedQuantity:String(quantity??qty),quantityKind:unit?.quantityKind,baseUnitName:p.baseUnit,balanceAfter:after.toString()});};
   if(table==='upload'&&method==='POST'){if(typeof data.image!=='string'||!data.image.startsWith('data:image/'))throw new Error('Choose a local image');return {url:data.image,secure_url:data.image};}
@@ -71,7 +93,6 @@ function localRequest(state, url, method='GET', input={}, makeId) {
     move(p,qty,'ADJUSTMENT',data.reason,unit,data.adjustment);return enrich(table,p);
   }
   if((table==='stock-transfers'||table==='branches'&&id==='transfer')&&method==='POST'){
-    if(!admin)throw new Error('A manager must transfer stock');
     let transfer=table==='stock-transfers'&&id?state.records['stock-transfers'].find(t=>t.id===id):null;
     if(id&&table==='stock-transfers'&&!transfer)throw new Error('Transfer not found');
     if(!transfer){
@@ -95,7 +116,6 @@ function localRequest(state, url, method='GET', input={}, makeId) {
     return clone(transfer);
   }
   if(table==='products'&&id==='import-shared'||table==='branches'&&action==='import-products'){
-    if(!admin)throw new Error('A manager must import products');
     const targetBranch=table==='branches'?id:branch;const items=table==='branches'?data.items:[{productId:data.sourceProductId,openingStock:data.openingStock}];
     if(!state.records.branches.some(b=>b.id===targetBranch))throw new Error('Destination branch not found');
     const imported=items.map(item=>{const source=state.records.products.find(p=>p.id===item.productId);if(!source)throw new Error('Source product not found');if(state.records.products.some(p=>p.sourceProductId===source.id&&p.branchId===targetBranch))throw new Error('Product already imported');const p={...clone(source),...stamp(),sourceProductId:source.id,sourceBranchId:source.branchId,branchId:targetBranch,stockQuantity:validateQuantity(item.openingStock||0,resolveProductUnit(source),{allowZero:true}).toString(),barcode:null,units:source.units.map(u=>({...u,id:makeId(),barcode:null}))};state.records.products.push(p);return enrich('products',p);});return table==='products'?imported[0]:{products:imported};
