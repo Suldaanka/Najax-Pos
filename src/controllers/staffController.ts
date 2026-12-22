@@ -38,11 +38,51 @@ export const removeStaff = async (req: Request, res: Response) => {
     try {
         const { id } = req.params as { id: string };
 
-        // Don't allow removing the owner if we want to be safe, 
-        // but for now let's just implement the delete.
-        await (prisma as any).businessMember.delete({
+        const member = await prisma.businessMember.findUnique({
+            where: { id },
+            include: {
+                user: {
+                    select: {
+                        id: true,
+                        email: true,
+                        activeBusinessId: true
+                    }
+                }
+            }
+        });
+
+        if (!member) {
+            return res.status(404).json({ error: 'Staff member not found' });
+        }
+
+        if (member.role === 'OWNER') {
+            return res.status(400).json({ error: 'Cannot remove the business owner' });
+        }
+
+        await prisma.businessMember.delete({
             where: { id },
         });
+
+        if (member.user?.activeBusinessId === member.businessId) {
+            const fallbackMembership = await prisma.businessMember.findFirst({
+                where: { userId: member.userId },
+                orderBy: { createdAt: 'asc' }
+            });
+            await prisma.user.update({
+                where: { id: member.userId },
+                data: { activeBusinessId: fallbackMembership?.businessId ?? null }
+            });
+        }
+
+        if (member.user?.email) {
+            await prisma.invitation.deleteMany({
+                where: {
+                    businessId: member.businessId,
+                    email: { equals: member.user.email, mode: 'insensitive' }
+                }
+            });
+        }
+
         res.status(204).send();
     } catch (error) {
         console.error('Remove staff error:', error);

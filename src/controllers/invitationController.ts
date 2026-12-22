@@ -19,9 +19,10 @@ export class InvitationController {
             }
 
             const { email, role, branchId } = req.body;
-            console.log('Email:', email, 'Role:', role);
+            const normalizedEmail = typeof email === 'string' ? email.toLowerCase().trim() : '';
+            console.log('Email:', normalizedEmail, 'Role:', role);
 
-            if (!email) {
+            if (!normalizedEmail) {
                 return res.status(400).json({ error: 'Email is required' });
             }
 
@@ -78,7 +79,7 @@ export class InvitationController {
             const existingMember = await prisma.businessMember.findFirst({
                 where: {
                     businessId: business.id,
-                    user: { email }
+                    user: { email: { equals: normalizedEmail, mode: 'insensitive' } }
                 }
             });
 
@@ -89,7 +90,7 @@ export class InvitationController {
             // Check for pending invitation
             const existingInvitation = await prisma.invitation.findFirst({
                 where: {
-                    email,
+                    email: { equals: normalizedEmail, mode: 'insensitive' },
                     businessId: business.id,
                     status: 'PENDING',
                     expiresAt: {
@@ -115,7 +116,7 @@ export class InvitationController {
             // Create invitation
             const invitation = await prisma.invitation.create({
                 data: {
-                    email,
+                    email: normalizedEmail,
                     businessId: business.id,
                     role: role || 'STAFF',
                     branchId: fallbackBranch,
@@ -126,12 +127,9 @@ export class InvitationController {
             });
 
             // --- AUTO-LINKING LOGIC ---
-            // Normalize email for comparison
-            const normalizedEmail = email.toLowerCase().trim();
-            
-            // If the user already exists and has no active business, link them immediately
-            const targetUser = await prisma.user.findUnique({
-                where: { email: normalizedEmail }
+            // If the user already exists, link them immediately
+            const targetUser = await prisma.user.findFirst({
+                where: { email: { equals: normalizedEmail, mode: 'insensitive' } }
             });
 
             console.log('Target user search result:', targetUser ? `Found (ID: ${targetUser.id})` : 'Not found');
@@ -289,7 +287,7 @@ export class InvitationController {
             }
 
             // Verify email matches
-            if (user.email !== invitation.email) {
+            if (user.email.toLowerCase().trim() !== invitation.email.toLowerCase().trim()) {
                 return res.status(400).json({ error: 'This invitation is for a different email address' });
             }
 
@@ -372,7 +370,10 @@ export class InvitationController {
                 return res.status(403).json({ error: 'Only business owners can view invitations' });
             }
 
-            const where: any = { businessId: activeBusinessId };
+            const where: any = {
+                businessId: activeBusinessId,
+                status: { not: 'REVOKED' }
+            };
             if (branchId) {
                 where.branchId = branchId;
             }
@@ -418,7 +419,7 @@ export class InvitationController {
 
             const invitations = await prisma.invitation.findMany({
                 where: {
-                    email: user.email,
+                    email: { equals: user.email, mode: 'insensitive' },
                     status: 'PENDING',
                     expiresAt: {
                         gt: new Date()
@@ -484,10 +485,41 @@ export class InvitationController {
                 return res.status(403).json({ error: 'Cannot revoke invitation from another business' });
             }
 
-            // Update invitation status
-            await prisma.invitation.update({
-                where: { id: invitationId },
-                data: { status: 'REVOKED' }
+            // If the invited user was already linked to this business (e.g. auto-linked or accepted),
+            // remove their non-owner membership and clear activeBusinessId so they can be cleanly re-invited.
+            const invitedUser = await prisma.user.findFirst({
+                where: { email: { equals: invitation.email, mode: 'insensitive' } }
+            });
+
+            if (invitedUser) {
+                const invitedMembership = await prisma.businessMember.findFirst({
+                    where: {
+                        userId: invitedUser.id,
+                        businessId: invitation.businessId
+                    }
+                });
+
+                if (invitedMembership && invitedMembership.role !== 'OWNER') {
+                    await prisma.businessMember.delete({
+                        where: { id: invitedMembership.id }
+                    });
+
+                    if (invitedUser.activeBusinessId === invitation.businessId) {
+                        const fallbackMembership = await prisma.businessMember.findFirst({
+                            where: { userId: invitedUser.id },
+                            orderBy: { createdAt: 'asc' }
+                        });
+                        await prisma.user.update({
+                            where: { id: invitedUser.id },
+                            data: { activeBusinessId: fallbackMembership?.businessId ?? null }
+                        });
+                    }
+                }
+            }
+
+            // Delete the invitation record so it no longer appears in the list
+            await prisma.invitation.delete({
+                where: { id: invitationId }
             });
 
             return res.json({ message: 'Invitation revoked successfully' });
