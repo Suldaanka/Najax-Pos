@@ -41,7 +41,15 @@ const getBaseURL = () => {
     return baseUrl;
 };
 
-const getGoogleCallbackURL = () => `${getBaseURL()}/callback/google`;
+const getGoogleCallbackURL = () => {
+    const frontendUrl = process.env.FRONTEND_URL?.trim();
+    const origin = frontendUrl && frontendUrl !== "*"
+        ? frontendUrl.replace(/\/+$/, "")
+        : process.env.NODE_ENV === "production"
+            ? "https://najax.app"
+            : getBaseURL().replace(/\/api\/auth$/, "");
+    return `${origin}/api/auth/callback/google`;
+};
 export const auth = betterAuth({
     plugins: [
         expo()
