@@ -492,8 +492,25 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
             return res.status(403).json({ error: 'Forbidden: Access denied to this product' });
         }
         
-        await prisma.product.delete({
-            where: { id },
+        const [saleCount, purchaseCount, refundCount] = await Promise.all([
+            prisma.saleItem.count({ where: { productId: id } }),
+            prisma.purchaseItem.count({ where: { productId: id } }),
+            prisma.refundItem.count({ where: { productId: id } }),
+        ]);
+        if (saleCount > 0 || purchaseCount > 0 || refundCount > 0) {
+            return res.status(409).json({
+                error: 'This product has sales or purchase history, so it cannot be deleted.',
+            });
+        }
+
+        await prisma.$transaction(async (tx) => {
+            await tx.heldCartItem.deleteMany({ where: { productId: id } });
+            await tx.inventoryLot.deleteMany({ where: { productId: id } });
+            await tx.inventoryLevel.deleteMany({ where: { productId: id } });
+            await tx.stockLog.deleteMany({ where: { productId: id } });
+            await tx.productUnit.deleteMany({ where: { productId: id } });
+            await tx.productImage.deleteMany({ where: { productId: id } });
+            await tx.product.delete({ where: { id } });
         });
 
         if (req.user?.id) {

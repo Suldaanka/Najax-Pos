@@ -58,9 +58,26 @@ export const updateCategory = async (req: Request, res: Response) => {
     }
 };
 
-export const deleteCategory = async (req: Request, res: Response) => {
+export const deleteCategory = async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params as { id: string };
+        const businessId = req.user?.activeBusinessId;
+        if (!businessId) {
+            return res.status(400).json({ error: 'No active business selected' });
+        }
+
+        const category = await prisma.category.findFirst({ where: { id, businessId } });
+        if (!category) {
+            return res.status(404).json({ error: 'Category not found' });
+        }
+
+        const productCount = await prisma.product.count({ where: { categoryId: id, businessId } });
+        if (productCount > 0) {
+            return res.status(409).json({
+                error: 'This category still has products in it, so it cannot be deleted.',
+            });
+        }
+
         await prisma.category.delete({
             where: { id },
         });

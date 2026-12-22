@@ -22,6 +22,14 @@
       "types": "./dashboard.d.ts",
       "default": "./dashboard.js"
     },
+    "./valuation": {
+      "types": "./valuation.d.ts",
+      "default": "./valuation.js"
+    },
+    "./deletion": {
+      "types": "./deletion.d.ts",
+      "default": "./deletion.js"
+    },
     "./local-store": {
       "types": "./local-store.d.ts",
       "default": "./local-store.js"

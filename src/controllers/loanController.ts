@@ -345,12 +345,20 @@ export class LoanController {
                 return res.status(400).json({ error: 'No active business selected' });
             }
 
-            const loan = await prisma.loan.findUnique({ where: { id } });
+            const loan = await prisma.loan.findUnique({ where: { id }, include: { items: true } });
             if (!loan) return res.status(404).json({ error: 'Loan not found' });
             if (loan.businessId !== businessId) return res.status(403).json({ error: 'Forbidden' });
 
-            await prisma.loan.delete({
-                where: { id }
+            const hasPayments = Number(loan.paidAmount) > 0 || loan.items.some((item) => String(item.type).toUpperCase() === 'PAYMENT');
+            if (hasPayments) {
+                return res.status(409).json({
+                    error: 'This credit has payments recorded against it, so it cannot be deleted.',
+                });
+            }
+
+            await prisma.$transaction(async (tx) => {
+                await tx.loanItem.deleteMany({ where: { loanId: id } });
+                await tx.loan.delete({ where: { id } });
             });
             return res.status(204).send();
         } catch (error) {

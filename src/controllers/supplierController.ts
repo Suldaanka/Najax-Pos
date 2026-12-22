@@ -75,10 +75,26 @@ export class SupplierController {
 
     static async deleteSupplier(req: AuthRequest, res: Response) {
         try {
-            const { id } = req.params;
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+
+            const supplier = await prisma.supplier.findFirst({ where: { id, businessId } });
+            if (!supplier) {
+                return res.status(404).json({ error: 'Supplier not found' });
+            }
+
+            const purchaseCount = await prisma.purchase.count({ where: { supplierId: id, businessId } });
+            if (purchaseCount > 0) {
+                return res.status(409).json({
+                    error: 'This supplier has purchase history, so they cannot be deleted.',
+                });
+            }
 
             await prisma.supplier.delete({
-                where: { id: id as string }
+                where: { id }
             });
 
             return res.status(204).send();

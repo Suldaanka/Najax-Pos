@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { FinancialController } from "../controllers/financialController";
-import { checkAuth, checkPermission } from "../middlewares/authMiddleware";
+import { checkAuth, checkPermission, checkRole } from "../middlewares/authMiddleware";
 
 const router = Router();
 
@@ -25,10 +25,20 @@ router.post(
   checkPermission("financials.write"),
   FinancialController.adjustAccountBalance,
 );
+router.delete(
+  "/accounts/:id",
+  checkRole(["OWNER"]),
+  FinancialController.deleteAccount,
+);
 router.get(
   "/transactions",
   checkPermission("financials.read"),
   FinancialController.getTransactions,
+);
+router.delete(
+  "/transactions/:id",
+  checkRole(["OWNER"]),
+  FinancialController.deleteTransaction,
 );
 // Financial events that could not be posted because no account matched.
 router.get(

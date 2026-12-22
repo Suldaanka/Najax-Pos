@@ -107,13 +107,18 @@ export class InvitationController {
             const hashedToken = crypto.createHash('sha256').update(invitationToken).digest('hex');
             const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
+            const fallbackBranch = branchId
+                ? branchId
+                : ((await prisma.branch.findFirst({ where: { businessId: business.id, isMain: true } }))
+                    || (await prisma.branch.findFirst({ where: { businessId: business.id } })))?.id ?? null;
+
             // Create invitation
             const invitation = await prisma.invitation.create({
                 data: {
                     email,
                     businessId: business.id,
                     role: role || 'STAFF',
-                    branchId: branchId || null,
+                    branchId: fallbackBranch,
                     token: hashedToken,
                     invitedBy: user.id,
                     expiresAt
@@ -152,10 +157,16 @@ export class InvitationController {
                                 userId: targetUser.id,
                                 businessId: business.id,
                                 role: (role || 'STAFF') as any,
-                                branchId: branchId || null
+                                branchId: fallbackBranch
                             }
                         });
                         console.log(`[Auto-Link] Membership created for ${targetUser.id}`);
+                    } else if (!existingMembership.branchId && fallbackBranch) {
+                        await prisma.businessMember.update({
+                            where: { id: existingMembership.id },
+                            data: { branchId: fallbackBranch }
+                        });
+                        console.log(`[Auto-Link] Assigned default branch ${fallbackBranch} to existing member ${targetUser.id}`);
                     } else {
                         console.log(`[Auto-Link] User ${targetUser.id} is already a member.`);
                     }
@@ -294,22 +305,26 @@ export class InvitationController {
                 return res.status(400).json({ error: 'You are already a member of this business' });
             }
 
+            const resolvedBranchId = invitation.branchId
+                || ((await prisma.branch.findFirst({ where: { businessId: invitation.businessId, isMain: true } }))
+                    || (await prisma.branch.findFirst({ where: { businessId: invitation.businessId } })))?.id
+                || null;
+
             // Add user as member
             await prisma.businessMember.create({
                 data: {
                     userId: user.id,
                     businessId: invitation.businessId,
-                    role: invitation.role
+                    role: invitation.role,
+                    branchId: resolvedBranchId
                 }
             });
 
-            // Set as active business if they don't have one
-            if (!user.activeBusinessId) {
-                await prisma.user.update({
-                    where: { id: user.id },
-                    data: { activeBusinessId: invitation.businessId }
-                });
-            }
+            // Switch to the invited business so data loads immediately
+            await prisma.user.update({
+                where: { id: user.id },
+                data: { activeBusinessId: invitation.businessId }
+            });
 
             // Mark invitation as accepted
             await prisma.invitation.update({

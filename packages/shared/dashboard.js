@@ -1,4 +1,5 @@
 const Decimal = require('decimal.js');
+const { productStockValue } = require('./valuation');
 const n = v => new Decimal(v == null ? 0 : String(v));
 const sum = (rows, field) => rows.reduce((v, row) => v.plus(n(row[field])), n(0));
 // All callers use the same EAT calendar boundaries.
@@ -9,6 +10,50 @@ function dashboardRange(from, to, now = new Date()) {
   const start = new Date(from + 'T00:00:00+03:00'), end = new Date(to + 'T23:59:59.999+03:00');
   if (start > end) throw new Error('Start date must be before end date');
   return { start, end };
+}
+/**
+ * Whether a sale counts as money in.
+ *
+ * Mirrors how the app reads a sale, so the revenue on screen and the profit
+ * below it are never two different numbers.
+ */
+function isPaidSale(row) {
+  const state = String(row.paymentStatus ?? row.status ?? 'PAID').toUpperCase();
+  return !/REFUND|PEND|PART|LOAN|CREDIT|UNPAID/.test(state);
+}
+
+/**
+ * The money the shop is sitting on, and what it has earned.
+ *
+ * Stock value is what the stock on the shelf cost the shop. Net profit is
+ * what is left of the sales once the goods sold and the running costs are
+ * taken off — the figure that says whether the business is actually making
+ * money.
+ */
+function businessTotals({sales = [], expenses = [], refunds = [], products = []}) {
+  const revenue = sum(sales, 'totalAmount').minus(sum(refunds, 'totalAmount'));
+  // What the goods that were sold cost. The cost is snapshotted on the sale
+  // line, so a later price change cannot rewrite last month's profit.
+  const costOfGoods = sales.reduce((v, sale) => v.plus((sale.items || []).reduce((x, item) => {
+    const baseQty = n(item.baseQty ?? n(item.quantity).times(item.unitMultiplier || 1));
+    return x.plus(n(item.costSnapshot).times(baseQty));
+  }, n(0))), n(0));
+  const spent = sum(expenses, 'amount');
+  // What the stock on the shelf is worth, at what the shop paid for it.
+  // The cost of a base unit times the stock in base units — the same rule
+  // every other stock screen uses, so the dashboard never disagrees with the
+  // stock list.
+  const stockValue = products.reduce((v, product) => v.plus(productStockValue(product)), n(0));
+  const grossProfit = revenue.minus(costOfGoods);
+  return {
+    revenue: revenue.toNumber(),
+    costOfGoods: costOfGoods.toNumber(),
+    expenses: spent.toNumber(),
+    grossProfit: grossProfit.toNumber(),
+    netProfit: grossProfit.minus(spent).toNumber(),
+    stockValue: stockValue.toDecimalPlaces(2).toNumber(),
+    margin: revenue.isZero() ? 0 : grossProfit.div(revenue).times(100).toNumber(),
+  };
 }
 function buildDashboard({sales = [], expenses = [], refunds = [], products = [], loans = [], customers = [], purchases = []}, range) {
   const within = (r, field='createdAt') => { const t = new Date(r[field]); return t >= range.start && t <= range.end; };
@@ -39,13 +84,15 @@ function buildDashboard({sales = [], expenses = [], refunds = [], products = [],
   const gross = sum(sales,'totalAmount'), returned = sum(refunds,'totalAmount'), spent = sum(expenses,'amount');
   const bought = sum(purchases,'totalAmount');
   const out = products.filter(p=>n(p.stockQuantity).lte(0));
+  const totals = businessTotals({sales, expenses, refunds, products});
   return {
     revenue: gross.minus(returned).toNumber(), monthlyRevenue:gross.minus(returned).toNumber(), grossRevenue:gross.toNumber(), refunded:returned.toNumber(),
+    // What the shop is sitting on, and what it earned.
+    stockValue: totals.stockValue, costOfGoods: totals.costOfGoods, grossProfit: totals.grossProfit, netProfit: totals.netProfit, profitMargin: totals.margin,
     expenses:spent.toNumber(),monthlyExpenses:spent.toNumber(), recurringExpenses:0,
     netRevenue:gross.minus(returned).minus(spent).toNumber(),
     // The cost of the stock that was bought in this period.
     purchaseCost:bought.toNumber(), purchaseCount:purchases.length,
-    grossProfit:gross.minus(returned).minus(bought).toNumber(),
     pendingLoans:loans.filter(l=>['PENDING','PARTIAL'].includes(l.status)).reduce((v,l)=>v.plus(n(l.totalAmount).minus(n(l.paidAmount))),n(0)).toNumber(),
     outOfStock:out.slice(0,5),outOfStockCount:out.length,totalSalesCount:sales.length,totalProductsSold:sold.toNumber(),totalCustomersCount:customers.length,
     recentTransactions:[...sales].sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)).slice(0,8),
@@ -56,4 +103,4 @@ function buildDashboard({sales = [], expenses = [], refunds = [], products = [],
     range:{from:range.start.toISOString(),to:range.end.toISOString()},
   };
 }
-module.exports = {dashboardRange,buildDashboard};
+module.exports = {dashboardRange,buildDashboard,businessTotals,isPaidSale};

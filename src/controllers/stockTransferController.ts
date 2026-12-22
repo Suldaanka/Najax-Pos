@@ -129,4 +129,29 @@ export class StockTransferController {
             return res.status(500).json({ error: 'Failed to cancel transfer' });
         }
     }
+
+    static async remove(req: AuthRequest, res: Response) {
+        try {
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+            const transfer = await prisma.stockTransfer.findFirst({ where: { id, businessId } });
+            if (!transfer) return res.status(404).json({ error: 'Stock transfer not found' });
+            if (transfer.status === 'COMPLETED') {
+                return res.status(409).json({
+                    error: 'Completed stock transfers are part of your stock history and cannot be deleted.',
+                });
+            }
+            await prisma.$transaction(async (tx) => {
+                await tx.stockTransferItem.deleteMany({ where: { transferId: id } });
+                await tx.stockTransfer.delete({ where: { id } });
+            });
+            return res.status(204).send();
+        } catch (error) {
+            console.error('Delete stock transfer error:', error);
+            return res.status(500).json({ error: 'Failed to delete stock transfer' });
+        }
+    }
 }

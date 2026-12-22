@@ -35,21 +35,13 @@ async function sendWithResend(args: {
 
 const getBaseURL = () => {
     // Force backend's own domain for OAuth redirect consistency
-    const rawUrl = process.env.BETTER_AUTH_URL || (process.env.NODE_ENV === "production" ? "https://najax-backend-production.up.railway.app" : "http://localhost:5000");
+    const rawUrl = process.env.BETTER_AUTH_URL || (process.env.NODE_ENV === "production" ? "https://api.najax.app" : "http://localhost:5000");
     const baseUrl = rawUrl.endsWith("/api/auth") ? rawUrl : (rawUrl.endsWith("/") ? `${rawUrl}api/auth` : `${rawUrl}/api/auth`);
     console.log(`[AUTH] Initializing with baseURL: ${baseUrl} (NODE_ENV: ${process.env.NODE_ENV})`);
     return baseUrl;
 };
 
-const getGoogleCallbackURL = () => {
-    const frontendUrl = process.env.FRONTEND_URL?.trim();
-    const origin = frontendUrl && frontendUrl !== "*"
-        ? frontendUrl.replace(/\/+$/, "")
-        : process.env.NODE_ENV === "production"
-            ? "https://najax.app"
-            : getBaseURL().replace(/\/api\/auth$/, "");
-    return `${origin}/api/auth/callback/google`;
-};
+const getGoogleCallbackURL = () => `${getBaseURL()}/callback/google`;
 export const auth = betterAuth({
     plugins: [
         expo()
@@ -108,8 +100,7 @@ export const auth = betterAuth({
         google: {
             clientId: process.env.GOOGLE_CLIENT_ID || "",
             clientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
-            // Use the deployed frontend proxy so OAuth callbacks stay on najax.app.
-            // When FRONTEND_URL is unset or a wildcard, production falls back to najax.app.
+            // Google OAuth returns directly to the public Better Auth API domain.
             redirectURI: getGoogleCallbackURL(),
             authorizeQuery: {
                 prompt: "select_account",
@@ -144,6 +135,14 @@ export const auth = betterAuth({
     ],
     advanced: {
         cookiePrefix: "najax",
+        ...(process.env.NODE_ENV === "production"
+            ? {
+                crossSubDomainCookies: {
+                    enabled: true,
+                    domain: "najax.app",
+                },
+            }
+            : {}),
         defaultCookieAttributes: {
             // Must be "none" for cross-subdomain cookies on Railway public suffixes
             sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",

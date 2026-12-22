@@ -335,4 +335,56 @@ export class BranchController {
             return res.status(500).json({ error: 'Failed to fetch available products' });
         }
     }
+
+    static async deleteBranch(req: AuthRequest, res: Response) {
+        try {
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+
+            const branch = await prisma.branch.findFirst({ where: { id, businessId } });
+            if (!branch) {
+                return res.status(404).json({ error: 'Branch not found' });
+            }
+            if (branch.isMain) {
+                return res.status(409).json({ error: 'The main branch cannot be deleted.' });
+            }
+
+            const [products, sales, purchases, expenses, loans, members] = await Promise.all([
+                prisma.product.count({ where: { branchId: id, businessId } }),
+                prisma.sale.count({ where: { branchId: id, businessId } }),
+                prisma.purchase.count({ where: { branchId: id, businessId } }),
+                prisma.expense.count({ where: { branchId: id, businessId } }),
+                prisma.loan.count({ where: { branchId: id, businessId } }),
+                prisma.businessMember.count({ where: { branchId: id, businessId } }),
+            ]);
+            if (products + sales + purchases + expenses + loans + members > 0) {
+                return res.status(409).json({
+                    error: 'This branch still has products, transactions, or assigned staff, so it cannot be deleted.',
+                });
+            }
+
+            await prisma.$transaction(async (tx) => {
+                await tx.inventoryLevel.deleteMany({ where: { branchId: id } });
+                await tx.inventoryLot.deleteMany({ where: { branchId: id } });
+                await tx.branch.delete({ where: { id } });
+            });
+
+            await AuditService.logAction(
+                businessId,
+                req.user.id,
+                AuditAction.DELETE,
+                'BRANCH',
+                branch.id,
+                `Deleted branch: ${branch.name}`
+            );
+
+            return res.status(204).send();
+        } catch (error) {
+            console.error('Delete branch error:', error);
+            return res.status(500).json({ error: 'Failed to delete branch' });
+        }
+    }
 }

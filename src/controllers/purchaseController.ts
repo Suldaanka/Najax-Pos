@@ -235,19 +235,51 @@ export class PurchaseController {
 
     static async deletePurchase(req: AuthRequest, res: Response) {
         try {
-            const { id } = req.params;
+            const { id } = req.params as { id: string };
             const businessId = req.user?.activeBusinessId;
             if (!businessId) return res.status(400).json({ error: 'No active business selected' });
-            const purchase = await prisma.purchase.findFirst({ where: { id: id as string, businessId } });
+            const purchase = await prisma.purchase.findFirst({
+                where: { id, businessId },
+                include: { items: true },
+            });
             if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
-            await assertBranch(prisma,req.user,purchase.branchId!);
+            if (purchase.branchId) await assertBranch(prisma, req.user, purchase.branchId);
 
-            // In a real system, you might want to decide if deleting a purchase should revert stock
-            // For now, mirroring common patterns of just deleting the record
-            await prisma.$transaction([
-                prisma.purchaseItem.deleteMany({ where: { purchaseId: id as string } }),
-                prisma.purchase.delete({ where: { id: purchase.id } })
-            ]);
+            const posted = await prisma.journalEntry.findUnique({
+                where: { businessId_reference: { businessId, reference: `PURCHASE-${purchase.id}` } },
+                select: { id: true },
+            });
+            if (posted) {
+                return res.status(409).json({
+                    error: 'This purchase is posted to the ledger and cannot be deleted. Record a correcting entry instead.',
+                });
+            }
+
+            await prisma.$transaction(async (tx) => {
+                for (const item of purchase.items) {
+                    if (!item.productId) continue;
+                    const revertQty = new Decimal(item.baseQty ?? item.quantity).negated();
+                    if (!revertQty.isZero()) {
+                        await applyStockMovement(tx, {
+                            businessId,
+                            branchId: purchase.branchId || null,
+                            productId: item.productId,
+                            quantity: revertQty,
+                            type: 'ADJUSTMENT',
+                            note: `Reverted stock from deleted purchase #${purchase.id.slice(-5).toUpperCase()}`,
+                            reference: purchase.id,
+                            productUnitId: item.productUnitId || null,
+                            unitName: item.unitName || null,
+                        });
+                    }
+                }
+                const itemIds = purchase.items.map((item) => item.id);
+                if (itemIds.length) {
+                    await tx.inventoryLot.deleteMany({ where: { purchaseItemId: { in: itemIds } } });
+                }
+                await tx.purchaseItem.deleteMany({ where: { purchaseId: purchase.id } });
+                await tx.purchase.delete({ where: { id: purchase.id } });
+            });
 
             return res.status(204).send();
         } catch (error) {

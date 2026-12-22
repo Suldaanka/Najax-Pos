@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { BranchController } from '../controllers/branchController';
-import { checkAuth, checkPermission } from '../middlewares/authMiddleware';
+import { checkAuth, checkPermission, checkRole } from '../middlewares/authMiddleware';
 
 const router = Router();
 
@@ -24,5 +24,8 @@ router.post('/transfer', checkPermission('branches.write'), BranchController.tra
 
 // promote a branch to "main"
 router.patch('/:id/set-main', checkPermission('branches.write'), BranchController.setMainBranch);
+
+// delete a non-main branch that has no linked business records
+router.delete('/:id', checkRole(['OWNER']), BranchController.deleteBranch);
 
 export default router;

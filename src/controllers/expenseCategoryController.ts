@@ -78,6 +78,20 @@ export class ExpenseCategoryController {
                     .status(400)
                     .json({ error: 'System categories cannot be deleted' });
             }
+            const used = await prisma.expense.count({
+                where: {
+                    businessId: user.activeBusinessId,
+                    OR: [
+                        { categoryId: cat.id },
+                        { category: { equals: cat.name, mode: 'insensitive' } },
+                    ],
+                },
+            });
+            if (used > 0) {
+                return res
+                    .status(409)
+                    .json({ error: 'This category still has expenses in it, so it cannot be deleted.' });
+            }
             await prisma.expenseCategory.delete({ where: { id } });
             return res.json({ ok: true });
         } catch (error) {

@@ -90,4 +90,29 @@ export class NotificationController {
             return res.status(500).json({ error: 'Failed to mark all read' });
         }
     }
+
+    static async remove(req: AuthRequest, res: Response) {
+        try {
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+            const notification = await prisma.notification.findFirst({
+                where: {
+                    id,
+                    businessId,
+                    OR: [{ userId: req.user.id }, { userId: null }],
+                },
+            });
+            if (!notification) {
+                return res.status(404).json({ error: 'Notification not found' });
+            }
+            await prisma.notification.delete({ where: { id } });
+            return res.status(204).send();
+        } catch (error) {
+            console.error('Delete notification error:', error);
+            return res.status(500).json({ error: 'Failed to delete notification' });
+        }
+    }
 }

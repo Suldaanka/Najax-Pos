@@ -103,4 +103,35 @@ export class RefundController {
             return res.status(500).json({ error: 'Failed to fetch refunds' });
         }
     }
+
+    static async deleteRefund(req: AuthRequest, res: Response) {
+        try {
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+            const refund = await prisma.refund.findFirst({ where: { id, businessId } });
+            if (!refund) {
+                return res.status(404).json({ error: 'Refund not found' });
+            }
+            const posted = await prisma.journalEntry.findUnique({
+                where: { businessId_reference: { businessId, reference: `REFUND-${refund.id}` } },
+                select: { id: true },
+            });
+            if (posted) {
+                return res.status(409).json({
+                    error: 'This refund is posted to the ledger and cannot be deleted. Record a correcting entry instead.',
+                });
+            }
+            await prisma.$transaction(async (tx) => {
+                await tx.refundItem.deleteMany({ where: { refundId: id } });
+                await tx.refund.delete({ where: { id } });
+            });
+            return res.status(204).send();
+        } catch (error) {
+            console.error('Delete refund error:', error);
+            return res.status(500).json({ error: 'Failed to delete refund' });
+        }
+    }
 }

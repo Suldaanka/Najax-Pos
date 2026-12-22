@@ -26,5 +26,6 @@ router.delete('/purchases/:id', checkAuth as any, checkPermission('purchases.del
 // Exchange Rates
 router.get('/exchange-rates', checkAuth as any, ExchangeRateController.getExchangeRates as any);
 router.post('/exchange-rates', checkAuth as any, checkPermission('exchangeRates.write'), ExchangeRateController.updateExchangeRate as any);
+router.delete('/exchange-rates/:id', checkAuth as any, checkPermission('exchangeRates.write'), ExchangeRateController.deleteExchangeRate as any);
 
 export default router;

@@ -89,8 +89,30 @@ export const updateCustomer = async (req: AuthRequest, res: Response) => {
 export const deleteCustomer = async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params as { id: string };
-        await prisma.customer.delete({
-            where: { id },
+        const businessId = req.user?.activeBusinessId;
+        if (!businessId) {
+            return res.status(400).json({ error: 'No active business selected' });
+        }
+
+        const customer = await prisma.customer.findFirst({ where: { id, businessId } });
+        if (!customer) {
+            return res.status(404).json({ error: 'Customer not found' });
+        }
+
+        const openLoans = await prisma.loan.findMany({
+            where: { customerId: id, businessId },
+            select: { totalAmount: true, paidAmount: true, status: true },
+        });
+        if (openLoans.some((loan) => Number(loan.totalAmount) > Number(loan.paidAmount) || ['PENDING', 'PARTIAL'].includes(loan.status))) {
+            return res.status(409).json({
+                error: 'This customer still has an open balance, so they cannot be deleted.',
+            });
+        }
+
+        await prisma.$transaction(async (tx) => {
+            await tx.sale.updateMany({ where: { customerId: id, businessId }, data: { customerId: null } });
+            await tx.loan.deleteMany({ where: { customerId: id, businessId } });
+            await tx.customer.delete({ where: { id } });
         });
         res.status(204).send();
     } catch (error) {

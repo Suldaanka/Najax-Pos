@@ -640,4 +640,58 @@ export class FinancialController {
       return reportError(res, error, "Pay supplier error");
     }
   }
+
+  static async deleteAccount(req: AuthRequest, res: Response) {
+    try {
+      const { id } = req.params as { id: string };
+      const businessId = req.user?.activeBusinessId;
+      if (!businessId) {
+        return res.status(400).json({ error: "No active business selected" });
+      }
+      const account = await prisma.financialAccount.findFirst({ where: { id, businessId } });
+      if (!account) {
+        return res.status(404).json({ error: "Financial account not found" });
+      }
+      const [txCount, lineCount] = await Promise.all([
+        prisma.accountTransaction.count({ where: { accountId: id, businessId } }),
+        prisma.journalLine.count({ where: { accountId: id } }),
+      ]);
+      if (txCount > 0 || lineCount > 0 || Number(account.currentBalance) !== 0) {
+        return res.status(409).json({
+          error: "This financial account has recorded transactions or a non-zero balance, so it cannot be deleted.",
+        });
+      }
+      await prisma.financialAccount.delete({ where: { id } });
+      await AuditService.logAction(
+        businessId,
+        req.user.id,
+        AuditAction.DELETE,
+        "FINANCIAL_ACCOUNT",
+        account.id,
+        { name: account.name },
+      );
+      return res.status(204).send();
+    } catch (error) {
+      return reportError(res, error, "Delete financial account error");
+    }
+  }
+
+  static async deleteTransaction(req: AuthRequest, res: Response) {
+    try {
+      const { id } = req.params as { id: string };
+      const businessId = req.user?.activeBusinessId;
+      if (!businessId) {
+        return res.status(400).json({ error: "No active business selected" });
+      }
+      const transaction = await prisma.accountTransaction.findFirst({ where: { id, businessId } });
+      if (!transaction) {
+        return res.status(404).json({ error: "Transaction not found" });
+      }
+      return res.status(409).json({
+        error: "Posted financial transactions cannot be deleted. Record a reversing adjustment instead.",
+      });
+    } catch (error) {
+      return reportError(res, error, "Delete transaction error");
+    }
+  }
 }

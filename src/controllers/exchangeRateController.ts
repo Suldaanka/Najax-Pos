@@ -59,4 +59,23 @@ export class ExchangeRateController {
             return res.status(500).json({ error: 'Failed to update exchange rate' });
         }
     }
+
+    static async deleteExchangeRate(req: AuthRequest, res: Response) {
+        try {
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+            const rate = await prisma.exchangeRate.findFirst({ where: { id, businessId } });
+            if (!rate) {
+                return res.status(404).json({ error: 'Exchange rate not found' });
+            }
+            await prisma.exchangeRate.delete({ where: { id } });
+            return res.status(204).send();
+        } catch (error) {
+            console.error('Delete exchange rate error:', error);
+            return res.status(500).json({ error: 'Failed to delete exchange rate' });
+        }
+    }
 }
