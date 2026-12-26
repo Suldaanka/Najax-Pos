@@ -26,7 +26,7 @@ export class SaleController {
             let activeBusinessId = user?.activeBusinessId || req.user?.activeBusinessId;
             if (!activeBusinessId && user?.id) {
                 const membership = await prisma.businessMember.findFirst({
-                    where: { userId: user.id },
+                    where: { userId: user.id, status: 'ACTIVE' },
                     orderBy: { createdAt: 'asc' }
                 });
                 if (membership) {
@@ -43,7 +43,12 @@ export class SaleController {
             }
 
             // Validate and fallback target branch
+            const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+            const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
             let targetBranchId: string | null = (branchId && branchId !== 'all' && branchId !== 'null' && branchId !== 'undefined') ? branchId : null;
+            if (!targetBranchId && !isBusinessAdmin && memberBranchId) {
+                targetBranchId = memberBranchId;
+            }
             if (targetBranchId) {
                 const branchExists = await prisma.branch.findFirst({
                     where: { id: targetBranchId, businessId: activeBusinessId }
@@ -61,8 +66,6 @@ export class SaleController {
                 });
                 targetBranchId = mainBranch?.id || null;
             }
-            const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
-            const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
             if (!isBusinessAdmin && memberBranchId && targetBranchId !== memberBranchId) {
                 return res.status(403).json({ error: 'You can only create sales for your assigned branch' });
             }

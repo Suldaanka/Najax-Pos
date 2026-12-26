@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { prisma } from "../lib/prisma";
-import { can, deniedMessage } from "@najax/shared/permissions";
+import { can, deniedMessage, seesAllBranches } from "@najax/shared/permissions";
 
 export interface AuthRequest extends Request {
     user?: any;
@@ -91,57 +91,69 @@ export const checkAuth = async (req: AuthRequest, res: Response, next: NextFunct
             console.log(`[AUTH] User: ${dbUser.email}, ID: ${dbUser.id}, ActiveBusiness: ${dbUser.activeBusinessId}`);
         }
 
-        // Fetch user role and business name for the active business
-        // OR Self-heal if no activeBusinessId is currently selected
-        if (!req.user.activeBusinessId) {
-            const firstMembership = await prisma.businessMember.findFirst({
-                where: { userId: req.user.id },
-                include: {
-                    business: {
-                        select: { name: true }
-                    }
-                }
-            });
-
-            if (firstMembership) {
-                // Update the user record so future requests are faster
-                await prisma.user.update({
-                    where: { id: req.user.id },
-                    data: { activeBusinessId: firstMembership.businessId }
-                });
-                
-                req.user.activeBusinessId = firstMembership.businessId;
-                req.user.role = firstMembership.role;
-                req.user.memberBranchId = firstMembership.branchId;
-                req.user.activeBusinessName = firstMembership.business.name;
-                
-                if (process.env.NODE_ENV !== 'production') {
-                    console.log(`[AUTH] Self-healed: Set activeBusinessId to ${firstMembership.businessId} for user ${req.user.id}`);
-                }
-            }
-        } else {
-            // Already has an activeBusinessId, just fetch the role/name
-            const membership = await prisma.businessMember.findUnique({
+        // Resolve the role and business for the active business. If there is no
+        // active business, or the user lost access to it (removed / suspended),
+        // self-heal to another ACTIVE membership instead of rejecting the
+        // request: the mobile app treats a 403 here as "signed out", which used
+        // to log staff out instead of opening the business they belong to.
+        let membership = req.user.activeBusinessId
+            ? await prisma.businessMember.findUnique({
                 where: {
                     userId_businessId: {
                         userId: req.user.id,
                         businessId: req.user.activeBusinessId
                     }
                 },
-                include: {
-                    business: {
-                        select: { name: true }
-                    }
-                }
-            });
+                include: { business: { select: { name: true } } }
+            })
+            : null;
 
-            if (membership && membership.status === 'ACTIVE') {
-                req.user.role = membership.role;
-                req.user.memberBranchId = membership.branchId;
-                req.user.activeBusinessName = membership.business.name;
-            } else {
-                return res.status(403).json({error:'You no longer have access to this business'});
+        if (!membership || membership.status !== 'ACTIVE') {
+            const fallback = await prisma.businessMember.findFirst({
+                where: { userId: req.user.id, status: 'ACTIVE' },
+                orderBy: { createdAt: 'asc' },
+                include: { business: { select: { name: true } } }
+            });
+            const nextBusinessId = fallback?.businessId ?? null;
+
+            if (nextBusinessId !== (req.user.activeBusinessId ?? null)) {
+                await prisma.user.update({
+                    where: { id: req.user.id },
+                    data: { activeBusinessId: nextBusinessId }
+                });
+                if (process.env.NODE_ENV !== 'production') {
+                    console.log(`[AUTH] Self-healed: activeBusinessId ${req.user.activeBusinessId} -> ${nextBusinessId} for user ${req.user.id}`);
+                }
             }
+
+            req.user.activeBusinessId = nextBusinessId;
+            membership = fallback;
+        }
+
+        if (membership) {
+            let resolvedBranchId = membership.branchId;
+            // Self-heal staff memberships that were created without a branchId
+            // (e.g. legacy invitations) so branch-scoped endpoints work immediately.
+            if (!seesAllBranches(membership.role) && !resolvedBranchId) {
+                const fallbackBranch = await prisma.branch.findFirst({
+                    where: { businessId: membership.businessId, isMain: true },
+                    select: { id: true }
+                }) || await prisma.branch.findFirst({
+                    where: { businessId: membership.businessId },
+                    orderBy: { createdAt: 'asc' },
+                    select: { id: true }
+                });
+                if (fallbackBranch) {
+                    resolvedBranchId = fallbackBranch.id;
+                    await prisma.businessMember.update({
+                        where: { id: membership.id },
+                        data: { branchId: fallbackBranch.id }
+                    }).catch(() => undefined);
+                }
+            }
+            req.user.role = membership.role;
+            req.user.memberBranchId = resolvedBranchId;
+            req.user.activeBusinessName = membership.business.name;
         }
 
         next();

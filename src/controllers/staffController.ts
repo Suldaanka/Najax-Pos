@@ -5,10 +5,15 @@ import { prisma } from '../lib/prisma';
 export const getStaff = async (req: AuthRequest, res: Response) => {
     try {
         const { branchId } = req.query as { branchId?: string };
-        const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+        // Only the caller's own active business. A `businessId` query for any
+        // other business used to leak that business's staff list.
+        const businessId = req.user?.activeBusinessId;
         
         if (!businessId) {
-            return res.status(400).json({ error: 'businessId is required' });
+            return res.status(400).json({ error: 'No active business selected' });
+        }
+        if (req.query.businessId && req.query.businessId !== businessId) {
+            return res.status(403).json({ error: 'You can only view staff of your active business' });
         }
 
         const where: any = { businessId };
@@ -34,7 +39,7 @@ export const getStaff = async (req: AuthRequest, res: Response) => {
     }
 };
 
-export const removeStaff = async (req: Request, res: Response) => {
+export const removeStaff = async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params as { id: string };
 
@@ -51,7 +56,8 @@ export const removeStaff = async (req: Request, res: Response) => {
             }
         });
 
-        if (!member) {
+        // A member of another business must look exactly like a missing one.
+        if (!member || member.businessId !== req.user?.activeBusinessId) {
             return res.status(404).json({ error: 'Staff member not found' });
         }
 
@@ -65,7 +71,7 @@ export const removeStaff = async (req: Request, res: Response) => {
 
         if (member.user?.activeBusinessId === member.businessId) {
             const fallbackMembership = await prisma.businessMember.findFirst({
-                where: { userId: member.userId },
+                where: { userId: member.userId, status: 'ACTIVE' },
                 orderBy: { createdAt: 'asc' }
             });
             await prisma.user.update({

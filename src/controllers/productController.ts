@@ -41,9 +41,13 @@ export const getProducts = async (req: AuthRequest, res: Response) => {
         // products owned by the user's active branch (via session-stored
         // branchId, fallback to Main Branch). Owners can override by
         // passing ?branchId=all to see the full business catalog.
+        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+        const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
         const branchParam = (req.query.branchId as string) || '';
         const scopeAll = branchParam === 'all';
-        let branchId = scopeAll ? undefined : branchParam || req.user?.activeBranchId;
+        let branchId = scopeAll
+            ? undefined
+            : branchParam || (!isBusinessAdmin && memberBranchId ? memberBranchId : req.user?.activeBranchId);
 
         if (!businessId) {
             return res.status(400).json({ error: 'businessId is required' });
@@ -60,8 +64,6 @@ export const getProducts = async (req: AuthRequest, res: Response) => {
             branchId = mainBranch?.id;
         }
 
-        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
-        const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
         if (!isBusinessAdmin && (scopeAll || (memberBranchId && branchId !== memberBranchId))) {
             return res.status(403).json({ error: 'You can only view products for your assigned branch' });
         }
@@ -249,7 +251,9 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
         }
 
         // Phase 2 — every product is owned by exactly one branch.
-        let branchId = requestedBranchId || req.user?.activeBranchId;
+        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+        const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
+        let branchId = requestedBranchId || (!isBusinessAdmin && memberBranchId ? memberBranchId : req.user?.activeBranchId);
         if (!branchId) {
             const mainBranch = await prisma.branch.findFirst({
                 where: { businessId, isMain: true },
@@ -257,8 +261,6 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
             });
             branchId = mainBranch?.id;
         }
-        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
-        const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
         if (!isBusinessAdmin && memberBranchId && branchId !== memberBranchId) {
             return res.status(403).json({ error: 'You can only create products for your assigned branch' });
         }

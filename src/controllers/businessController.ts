@@ -4,6 +4,7 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 import { AuditService } from '../services/auditService';
 import { AuditAction } from '@prisma/client';
 import { UnitController } from './unitController';
+import { INVITABLE_ROLES } from '../services/invitationService';
 
 export class BusinessController {
     // Create a new business (onboarding)
@@ -208,17 +209,24 @@ export class BusinessController {
             }
 
             const memberships = await prisma.businessMember.findMany({
-                where: { userId },
+                where: { userId, status: 'ACTIVE' },
                 include: {
                     business: true
-                }
+                },
+                orderBy: { createdAt: 'asc' }
             });
 
+            // `isActive` tells the app which business the server is serving
+            // right now, so it never switches a freshly invited member back to
+            // some other business just because it is first in the list.
+            const activeBusinessId = req.user?.activeBusinessId ?? null;
             const businesses = memberships.map(m => ({
                 id: m.business.id,
                 name: m.business.name,
                 type: m.business.type,
-                role: m.role
+                role: m.role,
+                branchId: m.branchId,
+                isActive: m.business.id === activeBusinessId
             }));
 
             return res.json(businesses);
@@ -246,7 +254,8 @@ export class BusinessController {
             const membership = await prisma.businessMember.findFirst({
                 where: {
                     userId,
-                    businessId
+                    businessId,
+                    status: 'ACTIVE'
                 }
             });
 
@@ -328,7 +337,7 @@ export class BusinessController {
                 return res.status(401).json({ error: 'Not authenticated' });
             }
 
-            if (!role || !['OWNER', 'STAFF'].includes(role)) {
+            if (!role || !(INVITABLE_ROLES as string[]).includes(role)) {
                 return res.status(400).json({ error: 'Invalid role' });
             }
 
@@ -456,13 +465,25 @@ export class BusinessController {
                 where: { id: targetMembership.id }
             });
 
-            // Reset activeBusinessId if it was this business
+            // Move the removed user to another business they still belong to
             if (targetMembership.user.activeBusinessId === currentUser.activeBusinessId) {
+                const fallbackMembership = await prisma.businessMember.findFirst({
+                    where: { userId: targetUserId, status: 'ACTIVE' },
+                    orderBy: { createdAt: 'asc' }
+                });
                 await prisma.user.update({
                     where: { id: targetUserId as string },
-                    data: { activeBusinessId: null }
+                    data: { activeBusinessId: fallbackMembership?.businessId ?? null }
                 });
             }
+
+            // Clear old invitations so the person can be invited again cleanly
+            await prisma.invitation.deleteMany({
+                where: {
+                    businessId: currentUser.activeBusinessId,
+                    email: { equals: targetMembership.user.email, mode: 'insensitive' }
+                }
+            });
 
             await AuditService.logAction(
                 currentUser.activeBusinessId,

@@ -3,32 +3,30 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 import { prisma } from '../lib/prisma';
 import { emailService } from '../services/emailService';
 import { SubscriptionService } from '../services/subscriptionService';
+import { INVITABLE_ROLES, InvitationService } from '../services/invitationService';
 import crypto from 'crypto';
 
 export class InvitationController {
     // Invite staff member (Owner only)
     static async inviteStaff(req: AuthRequest, res: Response) {
-        console.log('--- Invite Staff Debug ---');
-        console.log('Body:', JSON.stringify(req.body));
-        console.log('Headers:', JSON.stringify(req.headers));
-
         try {
             const userId = req.user?.id;
             if (!userId) {
                 return res.status(401).json({ error: 'Not authenticated', details: 'No active session' });
             }
 
-            const { email, role, branchId } = req.body;
+            const { email, branchId } = req.body;
             const normalizedEmail = typeof email === 'string' ? email.toLowerCase().trim() : '';
-            console.log('Email:', normalizedEmail, 'Role:', role);
+            const role = (typeof req.body.role === 'string' && req.body.role.trim()
+                ? req.body.role.trim().toUpperCase()
+                : 'STAFF') as (typeof INVITABLE_ROLES)[number];
 
-            if (!normalizedEmail) {
-                return res.status(400).json({ error: 'Email is required' });
+            if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+                return res.status(400).json({ error: 'A valid email is required' });
             }
 
-            // Validate role
-            const validRoles = ['STAFF', 'OWNER'];
-            if (role && !validRoles.includes(role)) {
+            // Validate role (every business role except platform admin)
+            if (!INVITABLE_ROLES.includes(role)) {
                 return res.status(400).json({ error: 'Invalid role', details: `Role ${role} is not valid` });
             }
 
@@ -36,8 +34,6 @@ export class InvitationController {
             const user = await prisma.user.findUnique({
                 where: { id: userId }
             });
-
-            console.log('User activeBusinessId:', user?.activeBusinessId);
 
             if (!user?.activeBusinessId) {
                 return res.status(400).json({
@@ -51,8 +47,11 @@ export class InvitationController {
             });
 
             if (!business) {
-                console.log('Business not found for ID:', user.activeBusinessId);
                 return res.status(400).json({ error: 'Active business not found' });
+            }
+
+            if (normalizedEmail === user.email.toLowerCase().trim()) {
+                return res.status(400).json({ error: 'You cannot invite yourself' });
             }
 
             // Check if user is owner of this business
@@ -63,10 +62,16 @@ export class InvitationController {
                 }
             });
 
-            console.log('Membership found:', !!membership, 'Role:', membership?.role);
-
             if (!membership || membership.role !== 'OWNER') {
                 return res.status(403).json({ error: 'Only business owners can invite staff' });
+            }
+
+            // A chosen branch must belong to this business.
+            if (branchId) {
+                const branch = await prisma.branch.findFirst({ where: { id: branchId, businessId: business.id } });
+                if (!branch) {
+                    return res.status(400).json({ error: 'Selected branch does not belong to this business' });
+                }
             }
 
             // Enforce staff limits
@@ -79,6 +84,7 @@ export class InvitationController {
             const existingMember = await prisma.businessMember.findFirst({
                 where: {
                     businessId: business.id,
+                    status: 'ACTIVE',
                     user: { email: { equals: normalizedEmail, mode: 'insensitive' } }
                 }
             });
@@ -108,18 +114,15 @@ export class InvitationController {
             const hashedToken = crypto.createHash('sha256').update(invitationToken).digest('hex');
             const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-            const fallbackBranch = branchId
-                ? branchId
-                : ((await prisma.branch.findFirst({ where: { businessId: business.id, isMain: true } }))
-                    || (await prisma.branch.findFirst({ where: { businessId: business.id } })))?.id ?? null;
+            const resolvedBranchId = await InvitationService.resolveBranchId(business.id, branchId);
 
             // Create invitation
             const invitation = await prisma.invitation.create({
                 data: {
                     email: normalizedEmail,
                     businessId: business.id,
-                    role: role || 'STAFF',
-                    branchId: fallbackBranch,
+                    role,
+                    branchId: resolvedBranchId,
                     token: hashedToken,
                     invitedBy: user.id,
                     expiresAt
@@ -127,64 +130,17 @@ export class InvitationController {
             });
 
             // --- AUTO-LINKING LOGIC ---
-            // If the user already exists, link them immediately
+            // If the user already has an account, link them immediately. The
+            // membership, the ACCEPTED status and the user's active business are
+            // written in one transaction so an invitation can never show as
+            // accepted while the member still has no access to the business.
             const targetUser = await prisma.user.findFirst({
                 where: { email: { equals: normalizedEmail, mode: 'insensitive' } }
             });
 
-            console.log('Target user search result:', targetUser ? `Found (ID: ${targetUser.id})` : 'Not found');
-
             if (targetUser) {
-                console.log(`[Auto-Link] Checking user ${targetUser.id} for business ${business.id}`);
-
                 try {
-                    // Check if they are ALREADY a member
-                    const existingMembership = await prisma.businessMember.findUnique({
-                        where: {
-                            userId_businessId: {
-                                userId: targetUser.id,
-                                businessId: business.id
-                            }
-                        }
-                    });
-
-                    if (!existingMembership) {
-                        // Create membership
-                        await prisma.businessMember.create({
-                            data: {
-                                userId: targetUser.id,
-                                businessId: business.id,
-                                role: (role || 'STAFF') as any,
-                                branchId: fallbackBranch
-                            }
-                        });
-                        console.log(`[Auto-Link] Membership created for ${targetUser.id}`);
-                    } else if (!existingMembership.branchId && fallbackBranch) {
-                        await prisma.businessMember.update({
-                            where: { id: existingMembership.id },
-                            data: { branchId: fallbackBranch }
-                        });
-                        console.log(`[Auto-Link] Assigned default branch ${fallbackBranch} to existing member ${targetUser.id}`);
-                    } else {
-                        console.log(`[Auto-Link] User ${targetUser.id} is already a member.`);
-                    }
-
-                    // Update user's active business IF they don't have one or if it's currently null
-                    // Or if we just want to force it to this one since they were invited here.
-                    await prisma.user.update({
-                        where: { id: targetUser.id },
-                        data: { 
-                            activeBusinessId: business.id
-                        }
-                    });
-                    console.log(`[Auto-Link] User ${targetUser.id} activeBusinessId ensured as ${business.id}`);
-
-                    // Mark invitation as accepted
-                    await prisma.invitation.update({
-                        where: { id: invitation.id },
-                        data: { status: 'ACCEPTED' }
-                    });
-                    console.log(`[Auto-Link] Invitation ${invitation.id} marked as ACCEPTED`);
+                    await InvitationService.linkUserToInvitation(targetUser.id, invitation);
 
                     return res.status(200).json({
                         message: 'User has been added to your business immediately.',
@@ -196,26 +152,37 @@ export class InvitationController {
                         }
                     });
                 } catch (linkError) {
-                    console.error('[Auto-Link] Critical Failure:', linkError);
-                    // We don't return here because we already created the PENDING invitation
+                    console.error('[Auto-Link] Failed, falling back to email invitation:', linkError);
+                    // The invitation stays PENDING; the user can still accept it from the app.
                 }
             }
 
-            // Send invitation email
-            await emailService.sendInvitationEmail(
-                email,
-                business.name,
-                user.name || user.email,
-                invitationToken,
-                role || 'STAFF'
-            );
+            // Send invitation email. A mail failure must not hide the fact that
+            // the invitation exists — the invitee can still join from the app.
+            let emailSent = true;
+            try {
+                await emailService.sendInvitationEmail(
+                    normalizedEmail,
+                    business.name,
+                    user.name || user.email,
+                    invitationToken,
+                    role
+                );
+            } catch (mailError) {
+                emailSent = false;
+                console.error('Invitation email failed:', mailError);
+            }
 
             return res.status(201).json({
-                message: 'Invitation sent successfully',
+                message: emailSent
+                    ? 'Invitation sent successfully'
+                    : 'Invitation created. The email could not be sent, but the user will see it when they sign up or sign in with this email.',
+                emailSent,
                 invitation: {
                     id: invitation.id,
                     email: invitation.email,
                     role: invitation.role,
+                    status: invitation.status,
                     expiresAt: invitation.expiresAt
                 }
             });
@@ -291,44 +258,9 @@ export class InvitationController {
                 return res.status(400).json({ error: 'This invitation is for a different email address' });
             }
 
-            // Check if user is already part of this business
-            const existingMembership = await prisma.businessMember.findFirst({
-                where: {
-                    userId: user.id,
-                    businessId: invitation.businessId
-                }
-            });
-
-            if (existingMembership) {
-                return res.status(400).json({ error: 'You are already a member of this business' });
-            }
-
-            const resolvedBranchId = invitation.branchId
-                || ((await prisma.branch.findFirst({ where: { businessId: invitation.businessId, isMain: true } }))
-                    || (await prisma.branch.findFirst({ where: { businessId: invitation.businessId } })))?.id
-                || null;
-
-            // Add user as member
-            await prisma.businessMember.create({
-                data: {
-                    userId: user.id,
-                    businessId: invitation.businessId,
-                    role: invitation.role,
-                    branchId: resolvedBranchId
-                }
-            });
-
-            // Switch to the invited business so data loads immediately
-            await prisma.user.update({
-                where: { id: user.id },
-                data: { activeBusinessId: invitation.businessId }
-            });
-
-            // Mark invitation as accepted
-            await prisma.invitation.update({
-                where: { id: invitation.id },
-                data: { status: 'ACCEPTED' }
-            });
+            // Membership (created or re-activated), ACCEPTED status and the
+            // active-business switch happen together. Accepting twice is harmless.
+            await InvitationService.linkUserToInvitation(user.id, invitation);
 
             return res.json({
                 message: 'Invitation accepted successfully',
