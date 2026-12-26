@@ -14,11 +14,25 @@ export const getCustomers = async (req: AuthRequest, res: Response) => {
         const where: any = { businessId };
         if (branchId) where.branchId = branchId;
 
-        const customers = await prisma.customer.findMany({
-            where,
-            orderBy: { name: 'asc' }
-        });
-        res.json(customers);
+        const [customers, saleStats] = await Promise.all([
+            prisma.customer.findMany({
+                where,
+                orderBy: { name: 'asc' }
+            }),
+            prisma.sale.groupBy({
+                by: ['customerId'],
+                where: { businessId, customerId: { not: null } },
+                _count: { id: true },
+                _sum: { totalAmount: true },
+            }),
+        ]);
+        const statsByCustomer = new Map(
+            saleStats.map((s) => [s.customerId, { visitCount: s._count.id, totalSpent: Number(s._sum.totalAmount ?? 0) }])
+        );
+        res.json(customers.map((c) => {
+            const st = statsByCustomer.get(c.id);
+            return { ...c, visitCount: st?.visitCount ?? 0, totalSpent: st?.totalSpent ?? 0 };
+        }));
     } catch (error) {
         console.error('Get customers error:', error);
         res.status(500).json({ error: 'Internal server error' });

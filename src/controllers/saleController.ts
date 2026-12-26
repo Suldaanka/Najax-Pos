@@ -504,9 +504,19 @@ export class SaleController {
                 return res.status(400).json({ error: 'No active business selected' });
             }
 
+            const role = String(req.user?.role || '').toUpperCase();
+            const isAdmin = ['OWNER', 'PLATFORM_ADMIN', 'MANAGER'].includes(role);
+            const isStaffOnly = !isAdmin && !['BRANCH_MANAGER', 'INVENTORY_MANAGER', 'ACCOUNTANT'].includes(role);
+            const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+
             const where: any = { businessId };
-            if (branchId) {
+            if (isAdmin && branchId) {
                 where.branchId = branchId;
+            } else if (!isAdmin && memberBranchId) {
+                where.OR = [{ branchId: memberBranchId }, { branchId: null }];
+            }
+            if (isStaffOnly && req.user?.id) {
+                where.staffId = req.user.id;
             }
 
             const sales = await prisma.sale.findMany({

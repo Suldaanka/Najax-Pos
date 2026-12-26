@@ -45,11 +45,15 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
             ? {businessId,OR:[{branchId:memberBranchId},{branchId:null}]}
             : {businessId};
         const canReadFinancials=can(role,'financials.read');
-        const [usage,branches,products,units,categories,customers,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates,accounts]=await Promise.all([
+        const isStaffOnly=!admin&&!['BRANCH_MANAGER','INVENTORY_MANAGER','ACCOUNTANT'].includes(String(role||'').toUpperCase());
+        const salesScope=isStaffOnly?{...scope,staffId:user.id}:scope;
+        const [usage,branches,products,units,categories,rawCustomers,customerSaleStats,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates,accounts]=await Promise.all([
             SubscriptionService.getUsage(businessId),prisma.branch.findMany({where:{businessId,...(!admin&&memberBranchId?{id:memberBranchId}:{})}}),
             prisma.product.findMany({where:scope,include:{units:true,images:true,category:true}}),prisma.unit.findMany({where:{businessId}}),prisma.category.findMany({where:{businessId}}),
-            prisma.customer.findMany({where:scope}),prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:scope}),
-            prisma.sale.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},customer:true}}),prisma.purchase.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},supplier:true}}),prisma.refund.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
+            prisma.customer.findMany({where:scope}),
+            prisma.sale.groupBy({by:['customerId'],where:{businessId,customerId:{not:null}},_count:{id:true},_sum:{totalAmount:true}}),
+            prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:scope}),
+            prisma.sale.findMany({where:salesScope,include:{items:{include:{product:{select:{id:true,name:true}}}},customer:true}}),prisma.purchase.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},supplier:true}}),prisma.refund.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
             prisma.loan.findMany({where:scope,include:{items:true}}),prisma.stockLog.findMany({where:scope}),prisma.heldCart.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
             prisma.expenseCategory.findMany({where:{businessId}}),prisma.recurringExpense.findMany({where:{businessId}}),prisma.business.findUnique({where:{id:businessId}}),
             prisma.stockTransfer.findMany({where:{businessId,...(!admin&&memberBranchId?{OR:[{fromBranchId:memberBranchId},{toBranchId:memberBranchId}]}:{})},include:{items:{include:{product:{select:{id:true,name:true}}}},fromBranch:true,toBranch:true}}),
@@ -58,6 +62,8 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
                 ? prisma.financialAccount.findMany({where:scope,orderBy:[{isActive:'desc'},{name:'asc'}]})
                 : prisma.financialAccount.findMany({where:{...scope,isActive:true},select:{id:true,businessId:true,branchId:true,name:true,type:true,currency:true,isActive:true},orderBy:[{name:'asc'}]}),
         ]);
+        const customerStatsMap=new Map(customerSaleStats.map((s)=>[s.customerId,{visitCount:s._count.id,totalSpent:Number(s._sum.totalAmount??0)}]));
+        const customers=rawCustomers.map((c)=>{const st=customerStatsMap.get(c.id);return {...c,visitCount:st?.visitCount??0,totalSpent:st?.totalSpent??0};});
         return res.json({scope:{userId:user.id,businessId,role,memberBranchId,activeBranchId:user.activeBranchId||branches.find(b=>b.isMain)?.id||memberBranchId},usage,business,
             records:{branches,products,units:units.map(u=>({...u,measurementType:u.category==='Weight'?'WEIGHT':u.category==='Volume'?'VOLUME':'COUNT'})),categories,customers,suppliers,expenses,sales,purchases,refunds,loans,'stock-logs':stockLogs,'held-carts':heldCarts,'expense-categories':expenseCategories,'recurring-expenses':recurringExpenses,'stock-transfers':transfers,'exchange-rates':exchangeRates,accounts}});
     }catch(e:any){return res.status(500).json({error:'Offline setup failed',details:e.message});}
