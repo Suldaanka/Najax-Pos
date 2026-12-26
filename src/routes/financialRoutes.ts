@@ -10,9 +10,11 @@ router.get(
   checkPermission("financials.read"),
   FinancialController.getOverview,
 );
+// Any business member who can ring up a sale needs the list of active payment
+// accounts at checkout; non-financial roles receive account options without balances.
 router.get(
   "/accounts",
-  checkPermission("financials.read"),
+  checkPermission("sales.write"),
   FinancialController.getAccounts,
 );
 router.post(

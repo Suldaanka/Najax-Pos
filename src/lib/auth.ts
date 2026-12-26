@@ -71,10 +71,10 @@ export const auth = betterAuth({
     },
     emailAndPassword: {
         enabled: true,
-        // Disable email verification in development so devs can sign in
-        // immediately after creating an account. Production sets
-        // REQUIRE_EMAIL_VERIFICATION=true via the deployment env.
-        requireEmailVerification: process.env.REQUIRE_EMAIL_VERIFICATION === 'true',
+        // Require email verification by default so dummy emails cannot enter
+        // the app unverified. Can be disabled explicitly with
+        // REQUIRE_EMAIL_VERIFICATION=false for local testing.
+        requireEmailVerification: process.env.REQUIRE_EMAIL_VERIFICATION !== 'false',
         async sendResetPassword(data, request) {
             await emailService.sendPasswordResetEmail(data.user.email, data.token);
         },

@@ -3,7 +3,7 @@ import { checkAuth } from '../middlewares/authMiddleware';
 import { prisma } from '../lib/prisma';
 import { SubscriptionService } from '../services/subscriptionService';
 import { InvitationService } from '../services/invitationService';
-import { seesAllBranches } from '@najax/shared/permissions';
+import { can, seesAllBranches } from '@najax/shared/permissions';
 const router=Router();
 router.get('/bootstrap',checkAuth,async(req:any,res)=>{
     try {
@@ -44,7 +44,8 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
         const scope=!admin&&memberBranchId
             ? {businessId,OR:[{branchId:memberBranchId},{branchId:null}]}
             : {businessId};
-        const [usage,branches,products,units,categories,customers,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates]=await Promise.all([
+        const canReadFinancials=can(role,'financials.read');
+        const [usage,branches,products,units,categories,customers,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates,accounts]=await Promise.all([
             SubscriptionService.getUsage(businessId),prisma.branch.findMany({where:{businessId,...(!admin&&memberBranchId?{id:memberBranchId}:{})}}),
             prisma.product.findMany({where:scope,include:{units:true,images:true,category:true}}),prisma.unit.findMany({where:{businessId}}),prisma.category.findMany({where:{businessId}}),
             prisma.customer.findMany({where:scope}),prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:scope}),
@@ -53,9 +54,12 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
             prisma.expenseCategory.findMany({where:{businessId}}),prisma.recurringExpense.findMany({where:{businessId}}),prisma.business.findUnique({where:{id:businessId}}),
             prisma.stockTransfer.findMany({where:{businessId,...(!admin&&memberBranchId?{OR:[{fromBranchId:memberBranchId},{toBranchId:memberBranchId}]}:{})},include:{items:{include:{product:{select:{id:true,name:true}}}},fromBranch:true,toBranch:true}}),
             prisma.exchangeRate.findMany({where:{businessId}}),
+            canReadFinancials
+                ? prisma.financialAccount.findMany({where:scope,orderBy:[{isActive:'desc'},{name:'asc'}]})
+                : prisma.financialAccount.findMany({where:{...scope,isActive:true},select:{id:true,businessId:true,branchId:true,name:true,type:true,currency:true,isActive:true},orderBy:[{name:'asc'}]}),
         ]);
         return res.json({scope:{userId:user.id,businessId,role,memberBranchId,activeBranchId:user.activeBranchId||branches.find(b=>b.isMain)?.id||memberBranchId},usage,business,
-            records:{branches,products,units:units.map(u=>({...u,measurementType:u.category==='Weight'?'WEIGHT':u.category==='Volume'?'VOLUME':'COUNT'})),categories,customers,suppliers,expenses,sales,purchases,refunds,loans,'stock-logs':stockLogs,'held-carts':heldCarts,'expense-categories':expenseCategories,'recurring-expenses':recurringExpenses,'stock-transfers':transfers,'exchange-rates':exchangeRates}});
+            records:{branches,products,units:units.map(u=>({...u,measurementType:u.category==='Weight'?'WEIGHT':u.category==='Volume'?'VOLUME':'COUNT'})),categories,customers,suppliers,expenses,sales,purchases,refunds,loans,'stock-logs':stockLogs,'held-carts':heldCarts,'expense-categories':expenseCategories,'recurring-expenses':recurringExpenses,'stock-transfers':transfers,'exchange-rates':exchangeRates,accounts}});
     }catch(e:any){return res.status(500).json({error:'Offline setup failed',details:e.message});}
 });
 export default router;

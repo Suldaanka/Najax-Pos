@@ -4,6 +4,7 @@ import Decimal from "decimal.js";
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
 import { AuthRequest } from "../middlewares/authMiddleware";
+import { can } from "@najax/shared/permissions";
 import { AuditService } from "../services/auditService";
 import { assertCanCreateAccount, getFinancialScope } from "../services/financialAccess";
 import {
@@ -124,8 +125,39 @@ function reportError(res: Response, error: unknown, label: string) {
 export class FinancialController {
   static async getAccounts(req: AuthRequest, res: Response) {
     try {
+      const businessId = req.user?.activeBusinessId as string | undefined;
+      if (!businessId) throw new FinancialError("No active business selected", 401);
+
       const rawBranchId = String(req.query.branchId ?? "");
       const branchId = rawBranchId && rawBranchId !== "all" ? rawBranchId : undefined;
+      const canReadFinancials = can(req.user?.role, "financials.read");
+
+      if (!canReadFinancials) {
+        const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+        const where: Prisma.FinancialAccountWhereInput = {
+          businessId,
+          isActive: true,
+          ...(memberBranchId
+            ? { OR: [{ branchId: null }, { branchId: memberBranchId }] }
+            : {}),
+        };
+        const accounts = await prisma.financialAccount.findMany({
+          where,
+          select: {
+            id: true,
+            businessId: true,
+            branchId: true,
+            name: true,
+            type: true,
+            currency: true,
+            isActive: true,
+            branch: { select: { id: true, name: true } },
+          },
+          orderBy: [{ name: "asc" }],
+        });
+        return res.json({ accounts });
+      }
+
       const scope = await getFinancialScope(req, branchId);
       const where: Prisma.FinancialAccountWhereInput = { businessId: scope.businessId };
       if (scope.requestedBranchId) {

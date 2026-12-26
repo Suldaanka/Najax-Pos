@@ -230,22 +230,23 @@ export class AuthController {
         try {
             const email = String(req.body?.email || '').trim().toLowerCase();
             if (!email) return res.status(400).json({ error: 'Email is required' });
-            const user = await prisma.user.findUnique({ where: { email } });
+            const user = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
             if (!user) return res.status(404).json({ error: 'No account found for this email' });
             if (user.emailVerified) return res.status(400).json({ error: 'Email is already verified' });
 
+            const normalized = user.email.trim().toLowerCase();
             const code = crypto.randomInt(100000, 1000000).toString();
             await prisma.verification.deleteMany({
-                where: { identifier: `email-verification-code:${email}` },
+                where: { identifier: `email-verification-code:${normalized}` },
             });
             await prisma.verification.create({
                 data: {
-                    identifier: `email-verification-code:${email}`,
+                    identifier: `email-verification-code:${normalized}`,
                     value: crypto.createHash('sha256').update(code).digest('hex'),
                     expiresAt: new Date(Date.now() + 15 * 60 * 1000),
                 },
             });
-            await emailService.sendVerificationCode(email, code);
+            await emailService.sendVerificationCode(user.email, code);
             return res.json({ message: 'Verification code sent' });
         } catch (error: any) {
             console.error('Send verification code error:', error);
@@ -260,15 +261,18 @@ export class AuthController {
             if (!email || !/^\d{6}$/.test(code)) {
                 return res.status(400).json({ error: 'Email and a 6-digit code are required' });
             }
+            const user = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
+            if (!user) return res.status(404).json({ error: 'No account found for this email' });
+            const normalized = user.email.trim().toLowerCase();
             const verification = await prisma.verification.findFirst({
                 where: {
-                    identifier: `email-verification-code:${email}`,
+                    identifier: `email-verification-code:${normalized}`,
                     value: crypto.createHash('sha256').update(code).digest('hex'),
                     expiresAt: { gt: new Date() },
                 },
             });
             if (!verification) return res.status(400).json({ error: 'Invalid or expired verification code' });
-            await prisma.user.update({ where: { email }, data: { emailVerified: true } });
+            await prisma.user.update({ where: { id: user.id }, data: { emailVerified: true } });
             await prisma.verification.delete({ where: { id: verification.id } });
             return res.json({ message: 'Email verified successfully' });
         } catch (error: any) {
