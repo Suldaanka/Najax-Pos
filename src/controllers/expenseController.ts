@@ -6,19 +6,14 @@ import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { AuditService } from '../services/auditService';
 import { postExpense } from '../services/financialPosting';
+import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
 import { AuditAction } from '@prisma/client';
 
 export const getExpenses = async (req: AuthRequest, res: Response) => {
     try {
-        const { branchId } = req.query as { branchId?: string };
-        const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
-
-        if (!businessId) {
-            return res.status(400).json({ error: 'businessId is required' });
-        }
-
-        const where: any = { businessId };
-        if (branchId) where.branchId = branchId;
+        const scope = await resolveReadBranchScope(req, req.query.branchId);
+        const where: any = { businessId: scope.businessId };
+        if (scope.branchId) where.branchId = scope.branchId;
 
         const expenses = await prisma.expense.findMany({
             where,
@@ -27,12 +22,21 @@ export const getExpenses = async (req: AuthRequest, res: Response) => {
                     select: {
                         name: true
                     }
+                },
+                branch: {
+                    select: {
+                        id: true,
+                        name: true
+                    }
                 }
             },
             orderBy: { date: 'desc' }
         });
         res.json(expenses);
-    } catch (error) {
+    } catch (error: any) {
+        if (error instanceof BranchScopeError) {
+            return res.status(error.status).json({ error: error.message });
+        }
         console.error('Get expenses error:', error);
         res.status(500).json({ error: 'Internal server error' });
     }
@@ -40,18 +44,15 @@ export const getExpenses = async (req: AuthRequest, res: Response) => {
 
 export const createExpense = async (req: AuthRequest, res: Response) => {
     try {
-        const { amount, description, category, date, branchId } = req.body;
+        const { amount, description, category, date } = req.body;
         const categoryId = (req.body.categoryId as string) || null;
         // Paid immediately from a financial account, or left unpaid until it is
         // settled. An unpaid expense becomes a liability and moves no balance.
         const accountId = (req.body.accountId as string) || null;
         const currency = String(req.body.currency || 'USD').toUpperCase();
-        const businessId = req.user?.activeBusinessId;
         const userId = req.user?.id;
+        const { businessId, branchId } = await resolveWriteBranchId(req, req.body.branchId);
 
-        if (!businessId) {
-            return res.status(400).json({ error: 'No active business selected' });
-        }
         if (!userId || amount === undefined || !description) {
             return res.status(400).json({ error: 'Missing required fields' });
         }

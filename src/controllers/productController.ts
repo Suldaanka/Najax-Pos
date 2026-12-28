@@ -43,8 +43,8 @@ export const getProducts = async (req: AuthRequest, res: Response) => {
         // passing ?branchId=all to see the full business catalog.
         const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
         const isBusinessAdmin = ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(req.user?.role);
-        const branchParam = (req.query.branchId as string) || '';
-        const scopeAll = branchParam === 'all';
+        const branchParam = String(req.query.branchId || '').trim();
+        const scopeAll = branchParam.toUpperCase() === 'ALL';
         let branchId = scopeAll
             ? undefined
             : branchParam || (!isBusinessAdmin && memberBranchId ? memberBranchId : req.user?.activeBranchId);

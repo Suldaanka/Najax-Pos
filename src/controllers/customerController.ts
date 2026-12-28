@@ -4,15 +4,14 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 
 export const getCustomers = async (req: AuthRequest, res: Response) => {
     try {
-        const { branchId } = req.query as { branchId?: string };
-        const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
-        
+        // Customers are organization-level (shared across every branch).
+        const businessId = req.user?.activeBusinessId;
+
         if (!businessId) {
-            return res.status(400).json({ error: 'businessId is required' });
+            return res.status(400).json({ error: 'No active business selected' });
         }
 
         const where: any = { businessId };
-        if (branchId) where.branchId = branchId;
 
         const [customers, saleStats] = await Promise.all([
             prisma.customer.findMany({

@@ -9,6 +9,7 @@ import { loadProductsForConversion, findUnit, resolveSaleUnit } from '../service
 import { resolveProductUnit, quantityToBase, toBaseQuantity, saleLine, UnitConfigurationError } from '@najax/shared/unit-policy';
 import { assertBranch, assertProductBranch } from '../services/unitScope';
 import { postSale } from '../services/financialPosting';
+import { BranchScopeError, resolveReadBranchScope } from '../services/branchScope';
 
 export class SaleController {
     static async createSale(req: AuthRequest, res: Response) {
@@ -497,23 +498,13 @@ export class SaleController {
 
     static async getSales(req: AuthRequest, res: Response) {
         try {
-            const { branchId } = req.query as { branchId?: string };
-            const businessId = req.user?.activeBusinessId;
-
-            if (!businessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
-
+            const scope = await resolveReadBranchScope(req, req.query.branchId);
             const role = String(req.user?.role || '').toUpperCase();
-            const isAdmin = ['OWNER', 'PLATFORM_ADMIN', 'MANAGER'].includes(role);
-            const isStaffOnly = !isAdmin && !['BRANCH_MANAGER', 'INVENTORY_MANAGER', 'ACCOUNTANT'].includes(role);
-            const memberBranchId = (req.user as any)?.memberBranchId as string | null | undefined;
+            const isStaffOnly = !scope.isAdmin && !['BRANCH_MANAGER', 'INVENTORY_MANAGER', 'ACCOUNTANT'].includes(role);
 
-            const where: any = { businessId };
-            if (isAdmin && branchId) {
-                where.branchId = branchId;
-            } else if (!isAdmin && memberBranchId) {
-                where.OR = [{ branchId: memberBranchId }, { branchId: null }];
+            const where: any = { businessId: scope.businessId };
+            if (scope.branchId) {
+                where.branchId = scope.branchId;
             }
             if (isStaffOnly && req.user?.id) {
                 where.staffId = req.user.id;
@@ -523,6 +514,7 @@ export class SaleController {
                 where,
                 include: {
                     customer: true,
+                    branch: { select: { id: true, name: true } },
                     items: {
                         include: {
                             product: true
@@ -539,7 +531,10 @@ export class SaleController {
             });
 
             return res.json(sales);
-        } catch (error) {
+        } catch (error: any) {
+            if (error instanceof BranchScopeError) {
+                return res.status(error.status).json({ error: error.message });
+            }
             console.error('Get sales error:', error);
             return res.status(500).json({ error: 'Failed to fetch sales' });
         }

@@ -4,6 +4,7 @@ import Decimal from 'decimal.js';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { postLoanPayment } from '../services/financialPosting';
+import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
 
 /**
  * Build a Prisma date-range filter from a `range` shortcut or an
@@ -71,21 +72,8 @@ export class LoanController {
     // Create or aggregate a loan
     static async createLoan(req: AuthRequest, res: Response) {
         try {
-            const { customerId, totalAmount, dueDate, saleId, note, branchId } = req.body;
-            const businessId = req.body.businessId || req.user?.activeBusinessId;
-
-            if (!businessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
-
-            // Use provided branchId or fallback to main branch
-            let targetBranchId = branchId;
-            if (!targetBranchId) {
-                const mainBranch = await prisma.branch.findFirst({
-                    where: { businessId, isMain: true }
-                });
-                targetBranchId = mainBranch?.id;
-            }
+            const { customerId, totalAmount, dueDate, saleId, note } = req.body;
+            const { businessId, branchId: targetBranchId } = await resolveWriteBranchId(req, req.body.branchId);
 
             // Check if there is an existing active loan for this customer and branch
             const existingLoan = await prisma.loan.findFirst({
@@ -171,8 +159,9 @@ export class LoanController {
                 200,
             );
 
-            const where: any = { businessId };
-            if (branchId) where.branchId = branchId;
+            const scope = await resolveReadBranchScope(req, branchId);
+            const where: any = { businessId: scope.businessId };
+            if (scope.branchId) where.branchId = scope.branchId;
             if (status && status !== 'all') where.status = String(status).toUpperCase();
             if (customerId) where.customerId = customerId;
 

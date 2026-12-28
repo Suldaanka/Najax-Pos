@@ -7,21 +7,17 @@ import { Prisma } from '@prisma/client';
 import { applyStockMovement } from '../services/stockMovement';
 import { convertPurchaseLine, loadProductsForConversion, findReceivingUnit } from '../services/unitConversion';
 import { postPurchase } from '../services/financialPosting';
+import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
 
 export class PurchaseController {
     static async getPurchases(req: AuthRequest, res: Response) {
         try {
-            const businessId = req.user?.activeBusinessId;
-            const branchId = ['OWNER','MANAGER','PLATFORM_ADMIN'].includes(req.user?.role) ? req.query.branchId as string|undefined : req.user?.memberBranchId||'__none__';
-
-            if (!businessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
-
+            const scope = await resolveReadBranchScope(req, req.query.branchId);
             const purchases = await prisma.purchase.findMany({
-                where: { businessId, ...(branchId ? { branchId } : {}) },
+                where: { businessId: scope.businessId, ...(scope.branchId ? { branchId: scope.branchId } : {}) },
                 include: {
                     supplier: true,
+                    branch: { select: { id: true, name: true } },
                     items: {
                         include: {
                             product: true
@@ -32,7 +28,10 @@ export class PurchaseController {
             });
 
             return res.json(purchases);
-        } catch (error) {
+        } catch (error: any) {
+            if (error instanceof BranchScopeError) {
+                return res.status(error.status).json({ error: error.message });
+            }
             console.error('Get purchases error:', error);
             return res.status(500).json({ error: 'Failed to fetch purchases' });
         }
@@ -41,17 +40,12 @@ export class PurchaseController {
     static async createPurchase(req: AuthRequest, res: Response) {
         try {
             const { supplierId, totalAmount, date, items } = req.body;
-            const businessId = req.user?.activeBusinessId;
-            const effectiveBranchId = req.body.branchId || req.user?.activeBranchId;
+            const { businessId, branchId: effectiveBranchId } = await resolveWriteBranchId(req, req.body.branchId);
             // Optional: paying the supplier from a financial account at the
             // time of purchase. Without it the purchase is on credit and raises
             // a payable instead of moving any balance.
             const accountId = (req.body.accountId as string) || null;
             const currency = String(req.body.currency || 'USD').toUpperCase();
-
-            if (!businessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
             if (!supplierId || !Array.isArray(items) || items.length === 0) {
                 return res.status(400).json({ error: 'A supplier and at least one purchase item are required' });
             }

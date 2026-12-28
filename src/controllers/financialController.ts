@@ -128,8 +128,8 @@ export class FinancialController {
       const businessId = req.user?.activeBusinessId as string | undefined;
       if (!businessId) throw new FinancialError("No active business selected", 401);
 
-      const rawBranchId = String(req.query.branchId ?? "");
-      const branchId = rawBranchId && rawBranchId !== "all" ? rawBranchId : undefined;
+      const rawBranchId = String(req.query.branchId ?? "").trim();
+      const branchId = rawBranchId && rawBranchId.toUpperCase() !== "ALL" ? rawBranchId : undefined;
       const canReadFinancials = can(req.user?.role, "financials.read");
 
       if (!canReadFinancials) {
@@ -378,8 +378,8 @@ export class FinancialController {
   }
   static async getTransactions(req: AuthRequest, res: Response) {
     try {
-      const rawBranchId = String(req.query.branchId ?? "");
-      const branchId = rawBranchId && rawBranchId !== "all" ? rawBranchId : undefined;
+      const rawBranchId = String(req.query.branchId ?? "").trim();
+      const branchId = rawBranchId && rawBranchId.toUpperCase() !== "ALL" ? rawBranchId : undefined;
       const scope = await getFinancialScope(req, branchId);
       const page = Math.max(Number.parseInt(String(req.query.page ?? "1"), 10) || 1, 1);
       const pageSize = Math.min(
@@ -445,8 +445,8 @@ export class FinancialController {
    */
   static async getOverview(req: AuthRequest, res: Response) {
     try {
-      const rawBranchId = String(req.query.branchId ?? "");
-      const branchId = rawBranchId && rawBranchId !== "all" ? rawBranchId : undefined;
+      const rawBranchId = String(req.query.branchId ?? "").trim();
+      const branchId = rawBranchId && rawBranchId.toUpperCase() !== "ALL" ? rawBranchId : undefined;
       const scope = await getFinancialScope(req, branchId);
 
       const { from, to, label } = parsePeriod(String(req.query.range ?? "thisMonth"), {

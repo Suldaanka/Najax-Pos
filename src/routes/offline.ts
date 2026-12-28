@@ -41,8 +41,15 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
                 || await prisma.branch.findFirst({where:{businessId}});
             memberBranchId=mainBranch?.id ?? null;
         }
+        // Strictly isolate branch-scoped operational records for non-admin roles
+        // (no fallback to Main Branch or unassigned records). Organization-level
+        // shared records (customers, suppliers, categories, units, exchange rates)
+        // are always scoped by businessId so every branch can access them.
         const scope=!admin&&memberBranchId
-            ? {businessId,OR:[{branchId:memberBranchId},{branchId:null}]}
+            ? {businessId,branchId:memberBranchId}
+            : {businessId};
+        const accountScope=!admin&&memberBranchId
+            ? {businessId,isActive:true,OR:[{branchId:memberBranchId},{branchId:null}]}
             : {businessId};
         const canReadFinancials=can(role,'financials.read');
         const isStaffOnly=!admin&&!['BRANCH_MANAGER','INVENTORY_MANAGER','ACCOUNTANT'].includes(String(role||'').toUpperCase());
@@ -50,7 +57,7 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
         const [usage,branches,products,units,categories,rawCustomers,customerSaleStats,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates,accounts]=await Promise.all([
             SubscriptionService.getUsage(businessId),prisma.branch.findMany({where:{businessId,...(!admin&&memberBranchId?{id:memberBranchId}:{})}}),
             prisma.product.findMany({where:scope,include:{units:true,images:true,category:true}}),prisma.unit.findMany({where:{businessId}}),prisma.category.findMany({where:{businessId}}),
-            prisma.customer.findMany({where:scope}),
+            prisma.customer.findMany({where:{businessId}}),
             prisma.sale.groupBy({by:['customerId'],where:{businessId,customerId:{not:null}},_count:{id:true},_sum:{totalAmount:true}}),
             prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:scope}),
             prisma.sale.findMany({where:salesScope,include:{items:{include:{product:{select:{id:true,name:true}}}},customer:true}}),prisma.purchase.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},supplier:true}}),prisma.refund.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
@@ -59,8 +66,8 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
             prisma.stockTransfer.findMany({where:{businessId,...(!admin&&memberBranchId?{OR:[{fromBranchId:memberBranchId},{toBranchId:memberBranchId}]}:{})},include:{items:{include:{product:{select:{id:true,name:true}}}},fromBranch:true,toBranch:true}}),
             prisma.exchangeRate.findMany({where:{businessId}}),
             canReadFinancials
-                ? prisma.financialAccount.findMany({where:scope,orderBy:[{isActive:'desc'},{name:'asc'}]})
-                : prisma.financialAccount.findMany({where:{...scope,isActive:true},select:{id:true,businessId:true,branchId:true,name:true,type:true,currency:true,isActive:true},orderBy:[{name:'asc'}]}),
+                ? prisma.financialAccount.findMany({where:accountScope,orderBy:[{isActive:'desc'},{name:'asc'}]})
+                : prisma.financialAccount.findMany({where:{...accountScope,isActive:true},select:{id:true,businessId:true,branchId:true,name:true,type:true,currency:true,isActive:true},orderBy:[{name:'asc'}]}),
         ]);
         const customerStatsMap=new Map(customerSaleStats.map((s)=>[s.customerId,{visitCount:s._count.id,totalSpent:Number(s._sum.totalAmount??0)}]));
         const customers=rawCustomers.map((c)=>{const st=customerStatsMap.get(c.id);return {...c,visitCount:st?.visitCount??0,totalSpent:st?.totalSpent??0};});

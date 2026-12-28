@@ -8,6 +8,7 @@ import { validateQuantity } from '@najax/shared/unit-policy';
 import { assertBranch } from '../services/unitScope';
 import { applyStockMovement } from '../services/stockMovement';
 import { postRefund } from '../services/financialPosting';
+import { BranchScopeError, resolveReadBranchScope } from '../services/branchScope';
 
 export class RefundController {
     static async processRefund(req: AuthRequest, res: Response) {
@@ -76,21 +77,12 @@ export class RefundController {
 
     static async getRefunds(req: AuthRequest, res: Response) {
         try {
-            // Tenant scope: accept query-string override BUT verify it matches the
-            // active business (prevent cross-tenant data leak).
-            const requestedBiz = req.query.businessId as string | undefined;
-            const businessId = (requestedBiz && requestedBiz === req.user?.activeBusinessId)
-                ? requestedBiz
-                : req.user?.activeBusinessId;
-
-            if (!businessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
-
+            const scope = await resolveReadBranchScope(req, req.query.branchId);
             const refunds = await prisma.refund.findMany({
-                where: { businessId, ...(!['OWNER','MANAGER','PLATFORM_ADMIN'].includes(req.user?.role)?{branchId:req.user?.memberBranchId||'__none__'}:{}) },
+                where: { businessId: scope.businessId, ...(scope.branchId ? { branchId: scope.branchId } : {}) },
                 include: {
                     sale: true,
+                    branch: { select: { id: true, name: true } },
                     items: { include: { product: true } },
                     staff: { select: { name: true } }
                 },
@@ -98,7 +90,10 @@ export class RefundController {
             });
 
             return res.json(refunds);
-        } catch (error) {
+        } catch (error: any) {
+            if (error instanceof BranchScopeError) {
+                return res.status(error.status).json({ error: error.message });
+            }
             console.error('Get refunds error:', error);
             return res.status(500).json({ error: 'Failed to fetch refunds' });
         }
