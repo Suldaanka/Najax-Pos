@@ -48,18 +48,32 @@ app.use((req, res, next) => {
 app.set('trust proxy', true);
 
 // CORS must come before Better Auth handler
-const allowedOrigins = (process.env.CORS_ORIGINS || process.env.FRONTEND_URL || '')
-    .split(',').map((origin) => origin.trim()).filter(Boolean);
+const defaultWebOrigins = [
+    'https://najax.app',
+    'https://www.najax.app',
+    'http://localhost:8081',
+    'http://localhost:19006',
+    'http://localhost:3000',
+    'http://127.0.0.1:8081',
+    'http://127.0.0.1:19006',
+    'http://127.0.0.1:3000',
+];
+const allowedOrigins = Array.from(new Set([
+    ...defaultWebOrigins,
+    ...(process.env.CORS_ORIGINS || process.env.FRONTEND_URL || '')
+        .split(',').map((origin) => origin.trim()).filter(Boolean),
+    ...(process.env.MOBILE_LAN_ORIGIN ? [process.env.MOBILE_LAN_ORIGIN.trim()] : []),
+]));
 app.use(cors({
     origin: (origin, callback) => {
         // Requests without an Origin are native/mobile or same-origin calls.
-        // Credentialed browser requests must be from an explicitly configured UI.
-        if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+        // Credentialed browser requests must be from an allowed UI origin.
+        if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes('*')) return callback(null, true);
         callback(new Error('Origin is not allowed by CORS'));
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'x-session-token', 'x-najax-operation', 'x-najax-business'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'x-session-token', 'x-najax-operation', 'x-najax-business', 'expo-origin'],
     exposedHeaders: ['Set-Cookie'],
 }));
 

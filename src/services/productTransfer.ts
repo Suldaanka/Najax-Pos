@@ -33,7 +33,19 @@ export async function completeTransfer(tx: Prisma.TransactionClient, user: any, 
         validateQuantity(item.quantity, { name: item.unitName, quantityKind: item.quantityKind || 'COUNT' });
         const factor = new Decimal(item.unitMultiplier ?? new Decimal(item.baseQty).div(item.quantity));
         const baseQty = new Decimal(item.quantity).times(factor);
-        let target = await tx.product.findFirst({ where: { businessId: user.activeBusinessId, branchId: transfer.toBranchId, sourceProductId: source.id }, include: { units: true } });
+        let target = await tx.product.findFirst({
+            where: {
+                businessId: user.activeBusinessId,
+                branchId: transfer.toBranchId,
+                OR: [
+                    { sourceProductId: source.id },
+                    ...(source.sourceProductId
+                        ? [{ id: source.sourceProductId }, { sourceProductId: source.sourceProductId }]
+                        : []),
+                ],
+            },
+            include: { units: true },
+        });
         if (!target) target = await tx.product.create({ data: {
             businessId: source.businessId, branchId: transfer.toBranchId, sourceProductId: source.id, sourceBranchId: source.branchId,
             name: source.name, categoryId: source.categoryId, brandId: source.brandId,

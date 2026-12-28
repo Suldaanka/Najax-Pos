@@ -71,33 +71,10 @@ export class StockTransferController {
      */
     static async approve(req: AuthRequest, res: Response) {
         try {
-            const { id } = req.params as { id: string };
-            const user = await prisma.user.findUnique({
-                where: { id: req.user.id },
-            });
-            if (!user?.activeBusinessId) {
-                return res.status(400).json({ error: 'No active business selected' });
-            }
-
-            const transfer = await prisma.stockTransfer.findFirst({
-                where: { id, businessId: user.activeBusinessId },
-            });
-            if (!transfer) return res.status(404).json({ error: 'Not found' });
-            await assertBranch(prisma,req.user,transfer.fromBranchId);
-            if (transfer.status !== 'PENDING') {
-                return res
-                    .status(400)
-                    .json({ error: `Cannot approve transfer in status ${transfer.status}` });
-            }
-
-            const updated = await prisma.stockTransfer.update({
-                where: { id },
-                data: { status: 'APPROVED' },
-            });
-            return res.json(updated);
-        } catch (error) {
+            return res.json(await prisma.$transaction(tx => completeTransfer(tx, req.user, String(req.params.id)), { timeout: 30000, maxWait: 10000 }));
+        } catch (error: any) {
             console.error('Approve transfer error:', error);
-            return res.status(500).json({ error: 'Failed to approve transfer' });
+            return res.status(400).json({ error: error.message || 'Failed to approve transfer' });
         }
     }
 
