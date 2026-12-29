@@ -287,6 +287,125 @@ export class FinancialController {
     }
   }
 
+  static async updateAccount(req: AuthRequest, res: Response) {
+    try {
+      const businessId = req.user?.activeBusinessId as string | undefined;
+      if (!businessId) throw new FinancialError("No active business selected", 401);
+
+      const id = String(req.params.id ?? "").trim();
+      if (!id) throw new FinancialError("Account id is required");
+
+      const account = await prisma.financialAccount.findFirst({ where: { id, businessId } });
+      if (!account) throw new FinancialError("Financial account not found in this business", 404);
+      const scope = await getFinancialScope(req, account.branchId ?? undefined);
+      if (scope.branchIds && account.branchId && !scope.branchIds.includes(account.branchId)) {
+        throw new FinancialError("You do not have access to this account's branch", 403);
+      }
+
+      const nextName = req.body.name !== undefined ? String(req.body.name ?? "").trim() : undefined;
+      const nextType = req.body.type !== undefined ? String(req.body.type ?? "").toUpperCase() : undefined;
+      const reason = typeof req.body.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : "Balance correction";
+      const hasBalanceUpdate = req.body.currentBalance !== undefined && req.body.currentBalance !== "";
+      const targetBalance = hasBalanceUpdate ? parseMoney(req.body.currentBalance, "Balance") : null;
+
+      if (nextName !== undefined && !nextName) {
+        throw new FinancialError("Account name is required");
+      }
+      if (nextType !== undefined && !ACCOUNT_TYPES.has(nextType as AccountType)) {
+        throw new FinancialError("Choose Cash, Bank, Mobile wallet, or Other");
+      }
+
+      const updated = await prisma.$transaction(async (tx) => {
+        if (nextName !== undefined || nextType !== undefined) {
+          await tx.financialAccount.update({
+            where: { id: account.id },
+            data: {
+              ...(nextName !== undefined ? { name: nextName } : {}),
+              ...(nextType !== undefined ? { type: nextType as AccountType } : {}),
+            },
+          });
+        }
+
+        if (targetBalance !== null) {
+          const current = new Decimal(account.currentBalance.toString());
+          const diff = targetBalance.minus(current);
+          if (!diff.isZero()) {
+            const add = diff.gt(0);
+            const absDiff = diff.abs();
+            const currency = account.currency.toUpperCase();
+            const conversion = await getBaseAmount(tx, businessId, currency, absDiff);
+            const ledgerIds = await resolveLedgerIds(tx, businessId, [LEDGER.OPENING_BALANCE_EQUITY]);
+            const equityId = ledgerIds.get(LEDGER.OPENING_BALANCE_EQUITY)!;
+
+            const adjustment = await tx.financialAdjustment.create({
+              data: {
+                businessId,
+                branchId: account.branchId,
+                accountId: account.id,
+                amount: diff.toFixed(),
+                currency,
+                baseAmount: conversion.baseAmount.toFixed(),
+                reason,
+                createdById: req.user!.id,
+              },
+            });
+
+            const entry = await postJournalEntry(tx, {
+              businessId,
+              branchId: account.branchId,
+              reference: `ADJ-${adjustment.id.slice(-6).toUpperCase()}`,
+              source: "ADJUSTMENT",
+              description: reason,
+              createdById: req.user!.id,
+              lines: [
+                {
+                  accountId: account.id,
+                  direction: add ? "DEBIT" : "CREDIT",
+                  amount: absDiff,
+                  currency,
+                  baseAmount: conversion.baseAmount,
+                  baseCurrency: "USD",
+                  exchangeRate: conversion.exchangeRate,
+                  description: reason,
+                },
+                {
+                  ledgerAccountId: equityId,
+                  direction: add ? "CREDIT" : "DEBIT",
+                  amount: conversion.baseAmount,
+                  currency: "USD",
+                  baseAmount: conversion.baseAmount,
+                  baseCurrency: "USD",
+                  exchangeRate: new Decimal(1),
+                  description: "Balance correction",
+                },
+              ],
+            });
+            await tx.financialAdjustment.update({
+              where: { id: adjustment.id },
+              data: { journalEntryId: entry.id },
+            });
+          }
+        }
+
+        return tx.financialAccount.findUniqueOrThrow({
+          where: { id: account.id },
+          include: { branch: { select: { id: true, name: true } } },
+        });
+      }, { timeout: 20_000, maxWait: 10_000 });
+
+      await AuditService.logAction(businessId, req.user.id, AuditAction.UPDATE, "FINANCIAL_ACCOUNT", account.id, {
+        name: updated.name,
+        type: updated.type,
+        currentBalance: updated.currentBalance.toString(),
+      });
+      return res.json({ account: updated });
+    } catch (error) {
+      return reportError(res, error, "Update financial account error");
+    }
+  }
+
   static async adjustAccountBalance(req: AuthRequest, res: Response) {
     try {
       const businessId = req.user?.activeBusinessId as string | undefined;

@@ -34,6 +34,7 @@ import unitRoutes from './routes/unitRoutes';
 import uploadRoutes from './routes/uploadRoutes';
 import offlineRoutes from './routes/offline';
 import financialRoutes from './routes/financialRoutes';
+import centralStoreRoutes from './routes/centralStoreRoutes';
 import { offlineWrites } from './middlewares/offlineMiddleware';
 
 const app = express();
@@ -96,6 +97,7 @@ app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 app.use('/api/offline', offlineRoutes);
 app.use(offlineWrites);
 app.use('/api/finance', financialRoutes);
+app.use('/api/central-store', centralStoreRoutes);
 app.use('/api/units', unitRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/business', businessRoutes);

@@ -5,7 +5,7 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 export class RecurringExpenseController {
     static async getRecurringExpenses(req: AuthRequest, res: Response) {
         try {
-            const businessId = (req.query.businessId as string) || req.user?.activeBusinessId;
+            const businessId = req.user?.activeBusinessId;
 
             if (!businessId) {
                 return res.status(400).json({ error: 'No active business selected' });
@@ -25,11 +25,15 @@ export class RecurringExpenseController {
 
     static async createRecurringExpense(req: AuthRequest, res: Response) {
         try {
-            const { name, amount } = req.body;
-            const businessId = req.body.businessId || req.user?.activeBusinessId;
+            const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+            const amount = Number(req.body?.amount);
+            const businessId = req.user?.activeBusinessId;
 
             if (!businessId) {
                 return res.status(400).json({ error: 'No active business selected' });
+            }
+            if (!name || !Number.isFinite(amount) || amount <= 0) {
+                return res.status(400).json({ error: 'Name and a positive amount are required' });
             }
 
             const recurringExpense = await prisma.recurringExpense.create({
@@ -50,7 +54,19 @@ export class RecurringExpenseController {
     static async updateRecurringExpense(req: AuthRequest, res: Response) {
         try {
             const id = req.params.id as string;
-            const { name, amount } = req.body;
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+            const existing = await prisma.recurringExpense.findFirst({ where: { id, businessId } });
+            if (!existing) {
+                return res.status(404).json({ error: 'Recurring expense not found' });
+            }
+            const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim() : existing.name;
+            const amount = req.body?.amount !== undefined ? Number(req.body.amount) : Number(existing.amount);
+            if (!Number.isFinite(amount) || amount <= 0) {
+                return res.status(400).json({ error: 'Amount must be positive' });
+            }
 
             const recurringExpense = await prisma.recurringExpense.update({
                 where: { id },
@@ -67,6 +83,14 @@ export class RecurringExpenseController {
     static async deleteRecurringExpense(req: AuthRequest, res: Response) {
         try {
             const id = req.params.id as string;
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+            const existing = await prisma.recurringExpense.findFirst({ where: { id, businessId } });
+            if (!existing) {
+                return res.status(404).json({ error: 'Recurring expense not found' });
+            }
 
             await prisma.recurringExpense.delete({
                 where: { id }

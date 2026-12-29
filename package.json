@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "tsx --test src/services/financialLedger.test.ts src/services/financialPosting.test.ts src/services/checkout.test.ts",
+    "test": "tsx --test src/services/financialLedger.test.ts src/services/financialPosting.test.ts src/services/checkout.test.ts src/services/centralStore.test.ts",
     "dev": "nodemon --exec tsx src/server.ts",
     "build": "tsc",
     "db:generate": "prisma generate",

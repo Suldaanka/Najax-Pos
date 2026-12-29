@@ -158,7 +158,7 @@ export class BusinessController {
     // Update business details
     static async updateBusiness(req: AuthRequest, res: Response) {
         try {
-            const { name, type, address, phone } = req.body;
+            const { name, type, address, phone, logoUrl } = req.body;
             const userId = req.user?.id;
 
             if (!userId) {
@@ -184,9 +184,22 @@ export class BusinessController {
                 return res.status(403).json({ error: 'Only business owners can update business details' });
             }
 
+            const normalizedLogoUrl =
+                logoUrl === undefined
+                    ? undefined
+                    : typeof logoUrl === 'string' && logoUrl.trim()
+                        ? logoUrl.trim()
+                        : null;
+
             const updatedBusiness = await prisma.business.update({
                 where: { id: user.activeBusinessId },
-                data: { name, type, address, phone }
+                data: {
+                    name,
+                    type,
+                    address,
+                    phone,
+                    ...(normalizedLogoUrl !== undefined ? { logoUrl: normalizedLogoUrl } : {})
+                }
             });
 
             return res.json({

@@ -11,9 +11,9 @@
  * roles that hold it; `can()` answers the question for one role.
  */
 
-const ALL_ROLES = ['OWNER', 'MANAGER', 'BRANCH_MANAGER', 'SELLER', 'INVENTORY_MANAGER', 'ACCOUNTANT', 'STAFF', 'PLATFORM_ADMIN'];
+const ALL_ROLES = ['OWNER', 'MANAGER', 'BRANCH_MANAGER', 'STORE_MANAGER', 'STOREKEEPER', 'SELLER', 'INVENTORY_MANAGER', 'ACCOUNTANT', 'STAFF', 'PLATFORM_ADMIN'];
 // Roles that run the whole business.
-const MANAGERS = ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER'];
+const MANAGERS = ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'INVENTORY_MANAGER', 'BRANCH_MANAGER', 'STORE_MANAGER'];
 // Roles that see every branch of the business, not just their own.
 const ALL_BRANCHES = ['OWNER', 'PLATFORM_ADMIN', 'MANAGER'];
 
@@ -53,6 +53,17 @@ const PERMISSIONS = {
   'business.edit': ['OWNER'],
   'subscription.manage': ['OWNER'],
   'audit.read': ['OWNER'],
+  // Central Store (Main Warehouse) management.
+  'centralStore.read': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER', 'STOREKEEPER', 'BRANCH_MANAGER', 'INVENTORY_MANAGER'],
+  'centralStore.manage': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER'],
+  'centralStore.receive': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER', 'STOREKEEPER'],
+  'centralStore.approve': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER'],
+  'centralStore.dispatch': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER', 'STOREKEEPER'],
+  'centralStore.adjust': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER'],
+  'centralStore.request': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'BRANCH_MANAGER', 'INVENTORY_MANAGER'],
+  'centralStore.receiveBranch': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'BRANCH_MANAGER', 'INVENTORY_MANAGER'],
+  'centralStore.users': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER'],
+  'centralStore.reports': ['OWNER', 'PLATFORM_ADMIN', 'MANAGER', 'STORE_MANAGER', 'ACCOUNTANT'],
 };
 
 /** Roles that see every branch of the business rather than only their own. */

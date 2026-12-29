@@ -53,6 +53,48 @@ export class BranchController {
         }
     }
 
+    static async updateBranch(req: AuthRequest, res: Response) {
+        try {
+            const { id } = req.params as { id: string };
+            const businessId = req.user?.activeBusinessId;
+            if (!businessId) {
+                return res.status(400).json({ error: 'No active business selected' });
+            }
+
+            const branch = await prisma.branch.findFirst({ where: { id, businessId } });
+            if (!branch) {
+                return res.status(404).json({ error: 'Branch not found' });
+            }
+
+            const { name, address, phone } = req.body ?? {};
+            const data: { name?: string; address?: string | null; phone?: string | null } = {};
+            if (name !== undefined) {
+                if (typeof name !== 'string' || !name.trim()) {
+                    return res.status(400).json({ error: 'Branch name is required' });
+                }
+                data.name = name.trim();
+            }
+            if (address !== undefined) data.address = typeof address === 'string' && address.trim() ? address.trim() : null;
+            if (phone !== undefined) data.phone = typeof phone === 'string' && phone.trim() ? phone.trim() : null;
+
+            const updated = await prisma.branch.update({ where: { id }, data });
+
+            await AuditService.logAction(
+                businessId,
+                req.user.id,
+                AuditAction.UPDATE,
+                'BRANCH',
+                id,
+                `Updated branch: ${branch.name}${data.name && data.name !== branch.name ? ` → ${data.name}` : ''}`
+            );
+
+            return res.json(updated);
+        } catch (error) {
+            console.error('Update branch error:', error);
+            return res.status(500).json({ error: 'Failed to update branch' });
+        }
+    }
+
     static async getBranches(req: AuthRequest, res: Response) {
         try {
             const user = await prisma.user.findUnique({

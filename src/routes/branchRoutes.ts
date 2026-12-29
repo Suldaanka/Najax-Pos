@@ -22,6 +22,9 @@ router.post('/:id/import-products', checkPermission('branches.write'), BranchCon
 // transfer stock between branches (existing flow, spec §8)
 router.post('/transfer', checkPermission('branches.write'), BranchController.transferStock);
 
+// rename / edit a branch
+router.put('/:id', checkPermission('branches.write'), BranchController.updateBranch);
+
 // promote a branch to "main"
 router.patch('/:id/set-main', checkPermission('branches.write'), BranchController.setMainBranch);
 

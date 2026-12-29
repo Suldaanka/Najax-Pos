@@ -22,6 +22,11 @@ router.post(
   checkPermission("financials.write"),
   FinancialController.createAccount,
 );
+router.put(
+  "/accounts/:id",
+  checkPermission("financials.write"),
+  FinancialController.updateAccount,
+);
 router.post(
   "/adjustments",
   checkPermission("financials.write"),

@@ -40,6 +40,14 @@ model User {
   transfersCompleted StockTransfer[] @relation("TransferCompletedBy")
   notifications    Notification[]
   branchesManaged  Branch[]    @relation("BranchManager")
+  // Central Store Management back-relations
+  centralStoreMemberships CentralStoreUser[]
+  storeMovementsCreated   StoreStockMovement[]     @relation("StoreMovementCreatedBy")
+  stockRequestsCreated    StockRequest[]           @relation("StockRequestCreatedBy")
+  stockRequestsReviewed   StockRequest[]           @relation("StockRequestReviewedBy")
+  storeTransfersPrepared  CentralStoreTransfer[]   @relation("StoreTransferPreparedBy")
+  storeTransfersDispatched CentralStoreTransfer[]  @relation("StoreTransferDispatchedBy")
+  stockReceiptsReceived   StockReceipt[]           @relation("StockReceiptReceivedBy")
 
   @@index([activeBusinessId])
 }
@@ -177,6 +185,12 @@ model Business {
   supplierPayments      SupplierPayment[]
   customerPayments      CustomerPayment[]
   unpostedOperations    UnpostedOperation[]
+  // Central Store Management (ONE Main Warehouse per business)
+  centralStore          CentralStore?
+  storeStockMovements   StoreStockMovement[]
+  stockRequests         StockRequest[]
+  centralStoreTransfers CentralStoreTransfer[]
+  stockReceipts         StockReceipt[]
 }
 
 model RecurringExpense {
@@ -273,6 +287,12 @@ model Product {
   inventoryLevels   InventoryLevel[]
   inventoryLots     InventoryLot[]
   refundItems       RefundItem[]
+  // Central Store Management back-relations
+  storeInventory        StoreInventory[]
+  storeStockMovements   StoreStockMovement[]
+  stockRequestItems     StockRequestItem[]
+  storeTransferItems    CentralStoreTransferItem[]
+  stockReceiptItems     StockReceiptItem[]
 
   @@unique([businessId, barcode])
   @@index([businessId])
@@ -492,6 +512,8 @@ model Purchase {
   // PHASE 7+ — financial module back-relations
   journalEntries  JournalEntry[]
   payments       SupplierPayment[]
+  // Central Store purchase receiving link
+  storeMovements StoreStockMovement[]
 
   @@index([businessId])
   @@index([supplierId])
@@ -566,6 +588,8 @@ enum Role {
   OWNER
   MANAGER
   BRANCH_MANAGER
+  STORE_MANAGER
+  STOREKEEPER
   SELLER
   INVENTORY_MANAGER
   ACCOUNTANT
@@ -693,6 +717,10 @@ model Branch {
   supplierPayments SupplierPayment[]
   customerPayments CustomerPayment[]
   unpostedOperations UnpostedOperation[]
+  // Central Store Management back-relations
+  stockRequests         StockRequest[]
+  centralStoreTransfers CentralStoreTransfer[]
+  stockReceipts         StockReceipt[]
 
   @@index([businessId])
   @@index([managerId])
@@ -839,6 +867,8 @@ model ProductUnit {
   cartItems    SaleItem[]
   heldCartItems    HeldCartItem[]
   transferItems    StockTransferItem[]
+  stockRequestItems StockRequestItem[]
+  storeTransferItems CentralStoreTransferItem[]
 
   @@unique([productId, name])
   @@index([productId])
@@ -1441,4 +1471,304 @@ model UnpostedOperation {
   @@unique([businessId, kind, sourceId])
   @@index([businessId, status])
   @@index([kind])
+}
+
+// =============================================================================
+// CENTRAL STORE MANAGEMENT MODULE (Main Warehouse -> Branch Supply Chain)
+// =============================================================================
+
+enum CentralStoreRole {
+  STORE_MANAGER
+  STOREKEEPER
+}
+
+enum StoreMovementType {
+  RECEIVE
+  PURCHASE_RECEIVE
+  DISPATCH
+  ADJUSTMENT
+  RETURN_FROM_BRANCH
+  DAMAGED
+}
+
+enum StockRequestStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  PARTIALLY_APPROVED
+  REJECTED
+  DISPATCHED
+  RECEIVED
+  PARTIALLY_RECEIVED
+  CANCELLED
+}
+
+enum StoreTransferStatus {
+  PREPARING
+  DISPATCHED
+  IN_TRANSIT
+  RECEIVED
+  PARTIALLY_RECEIVED
+  DISCREPANCY
+  CANCELLED
+}
+
+model CentralStore {
+  id                 String   @id @default(cuid())
+  businessId         String   @unique
+  name               String   @default("Main Warehouse")
+  code               String?  @default("WH-01")
+  address            String?
+  phone              String?
+  allowNegativeStock Boolean  @default(false)
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  business      Business               @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  users         CentralStoreUser[]
+  inventory     StoreInventory[]
+  movements     StoreStockMovement[]
+  stockRequests StockRequest[]
+  transfers     CentralStoreTransfer[]
+  receipts      StockReceipt[]
+}
+
+model CentralStoreUser {
+  id                 String           @id @default(cuid())
+  storeId            String
+  userId             String
+  role               CentralStoreRole @default(STOREKEEPER)
+  canReceiveStock    Boolean          @default(true)
+  canApproveRequests Boolean          @default(false)
+  canDispatch        Boolean          @default(false)
+  canAdjustStock     Boolean          @default(false)
+  isActive           Boolean          @default(true)
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  store CentralStore @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  user  User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, userId])
+  @@index([userId])
+}
+
+model StoreInventory {
+  id                String   @id @default(cuid())
+  storeId           String
+  productId         String
+  // All quantities are tracked in the product's canonical base unit (pcs / g / ml).
+  quantity          Decimal  @default(0)
+  reservedQty       Decimal  @default(0)
+  inTransitQty      Decimal  @default(0)
+  lowStockThreshold Int      @default(10)
+  averageCost       Decimal  @default(0)
+  updatedAt         DateTime @updatedAt
+
+  store   CentralStore @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, productId])
+  @@index([storeId])
+  @@index([productId])
+}
+
+model StoreStockMovement {
+  id               String            @id @default(cuid())
+  businessId       String
+  storeId          String
+  productId        String
+  type             StoreMovementType
+  quantity         Decimal // signed base-unit delta
+  oldStock         Decimal
+  newStock         Decimal
+  unitName         String?
+  selectedQuantity Decimal?
+  unitMultiplier   Decimal?
+  unitCost         Decimal?
+  reference        String?
+  note             String?
+  purchaseId       String?
+  transferId       String?
+  createdById      String?
+  createdAt        DateTime          @default(now())
+
+  business  Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store     CentralStore          @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product   Product               @relation(fields: [productId], references: [id], onDelete: Cascade)
+  purchase  Purchase?             @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  transfer  CentralStoreTransfer? @relation(fields: [transferId], references: [id], onDelete: SetNull)
+  createdBy User?                 @relation("StoreMovementCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([businessId])
+  @@index([storeId, createdAt])
+  @@index([productId])
+  @@index([purchaseId])
+  @@index([transferId])
+}
+
+model StockRequest {
+  id            String             @id @default(cuid())
+  businessId    String
+  storeId       String
+  branchId      String
+  requestNumber String
+  status        StockRequestStatus @default(SUBMITTED)
+  priority      String             @default("NORMAL") // NORMAL | URGENT
+  note          String?
+  reviewNote    String?
+  requestedById String?
+  reviewedById  String?
+  reviewedAt    DateTime?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  business    Business               @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store       CentralStore           @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  branch      Branch                 @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  requestedBy User?                  @relation("StockRequestCreatedBy", fields: [requestedById], references: [id], onDelete: SetNull)
+  reviewedBy  User?                  @relation("StockRequestReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  items       StockRequestItem[]
+  transfers   CentralStoreTransfer[]
+
+  @@unique([businessId, requestNumber])
+  @@index([businessId, status])
+  @@index([storeId])
+  @@index([branchId])
+}
+
+model StockRequestItem {
+  id                String   @id @default(cuid())
+  requestId         String
+  productId         String
+  productUnitId     String?
+  unitName          String
+  unitMultiplier    Decimal  @default(1)
+  requestedQty      Decimal
+  requestedBaseQty  Decimal
+  approvedQty       Decimal?
+  approvedBaseQty   Decimal?
+  dispatchedBaseQty Decimal  @default(0)
+  note              String?
+
+  request       StockRequest               @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  product       Product                    @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productUnit   ProductUnit?               @relation(fields: [productUnitId], references: [id], onDelete: SetNull)
+  transferItems CentralStoreTransferItem[]
+
+  @@index([requestId])
+  @@index([productId])
+}
+
+model CentralStoreTransfer {
+  id             String              @id @default(cuid())
+  businessId     String
+  storeId        String
+  branchId       String
+  requestId      String?
+  transferNumber String
+  status         StoreTransferStatus @default(PREPARING)
+  note           String?
+  dispatchNote   String?
+  preparedById   String?
+  dispatchedById String?
+  dispatchedAt   DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  business     Business                   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store        CentralStore               @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  branch       Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  request      StockRequest?              @relation(fields: [requestId], references: [id], onDelete: SetNull)
+  preparedBy   User?                      @relation("StoreTransferPreparedBy", fields: [preparedById], references: [id], onDelete: SetNull)
+  dispatchedBy User?                      @relation("StoreTransferDispatchedBy", fields: [dispatchedById], references: [id], onDelete: SetNull)
+  items        CentralStoreTransferItem[]
+  receipts     StockReceipt[]
+  movements    StoreStockMovement[]
+
+  @@unique([businessId, transferNumber])
+  @@index([businessId, status])
+  @@index([storeId])
+  @@index([branchId])
+  @@index([requestId])
+}
+
+model CentralStoreTransferItem {
+  id                String   @id @default(cuid())
+  transferId        String
+  requestItemId     String?
+  productId         String
+  productUnitId     String?
+  unitName          String
+  unitMultiplier    Decimal  @default(1)
+  approvedQty       Decimal
+  approvedBaseQty   Decimal
+  dispatchedQty     Decimal  @default(0)
+  dispatchedBaseQty Decimal  @default(0)
+  receivedBaseQty   Decimal  @default(0)
+  damagedBaseQty    Decimal  @default(0)
+  missingBaseQty    Decimal  @default(0)
+  unitCost          Decimal  @default(0)
+
+  transfer     CentralStoreTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  requestItem  StockRequestItem?    @relation(fields: [requestItemId], references: [id], onDelete: SetNull)
+  product      Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productUnit  ProductUnit?         @relation(fields: [productUnitId], references: [id], onDelete: SetNull)
+  receiptItems StockReceiptItem[]
+
+  @@index([transferId])
+  @@index([productId])
+}
+
+model StockReceipt {
+  id                 String   @id @default(cuid())
+  businessId         String
+  storeId            String
+  branchId           String
+  transferId         String
+  receiptNumber      String
+  idempotencyKey     String?  @unique
+  note               String?
+  discrepancySummary String?
+  receivedById       String?
+  receivedAt         DateTime @default(now())
+
+  business   Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  store      CentralStore         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  branch     Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  transfer   CentralStoreTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  receivedBy User?                @relation("StockReceiptReceivedBy", fields: [receivedById], references: [id], onDelete: SetNull)
+  items      StockReceiptItem[]
+
+  @@unique([businessId, receiptNumber])
+  @@index([businessId])
+  @@index([transferId])
+  @@index([branchId])
+}
+
+model StockReceiptItem {
+  id              String  @id @default(cuid())
+  receiptId       String
+  transferItemId  String
+  productId       String
+  unitName        String
+  unitMultiplier  Decimal @default(1)
+  expectedBaseQty Decimal
+  receivedQty     Decimal
+  receivedBaseQty Decimal
+  damagedQty      Decimal @default(0)
+  damagedBaseQty  Decimal @default(0)
+  missingQty      Decimal @default(0)
+  missingBaseQty  Decimal @default(0)
+  discrepancyNote String?
+
+  receipt      StockReceipt             @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  transferItem CentralStoreTransferItem @relation(fields: [transferItemId], references: [id], onDelete: Cascade)
+  product      Product                  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([receiptId])
+  @@index([transferItemId])
+  @@index([productId])
 }

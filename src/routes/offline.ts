@@ -57,7 +57,7 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
         const [usage,branches,products,units,categories,rawCustomers,customerSaleStats,suppliers,expenses,sales,purchases,refunds,loans,stockLogs,heldCarts,expenseCategories,recurringExpenses,business,transfers,exchangeRates,accounts]=await Promise.all([
             SubscriptionService.getUsage(businessId),prisma.branch.findMany({where:{businessId,...(!admin&&memberBranchId?{id:memberBranchId}:{})}}),
             prisma.product.findMany({where:scope,include:{units:true,images:true,category:true}}),prisma.unit.findMany({where:{businessId}}),prisma.category.findMany({where:{businessId}}),
-            prisma.customer.findMany({where:{businessId}}),
+            prisma.customer.findMany({where:scope}),
             prisma.sale.groupBy({by:['customerId'],where:{businessId,customerId:{not:null}},_count:{id:true},_sum:{totalAmount:true}}),
             prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:scope}),
             prisma.sale.findMany({where:salesScope,include:{items:{include:{product:{select:{id:true,name:true}}}},customer:true}}),prisma.purchase.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},supplier:true}}),prisma.refund.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),

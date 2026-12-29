@@ -1,17 +1,13 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
+import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
 
 export const getCustomers = async (req: AuthRequest, res: Response) => {
     try {
-        // Customers are organization-level (shared across every branch).
-        const businessId = req.user?.activeBusinessId;
-
-        if (!businessId) {
-            return res.status(400).json({ error: 'No active business selected' });
-        }
-
-        const where: any = { businessId };
+        const scope = await resolveReadBranchScope(req, req.query.branchId);
+        const where: any = { businessId: scope.businessId };
+        if (scope.branchId) where.branchId = scope.branchId;
 
         const [customers, saleStats] = await Promise.all([
             prisma.customer.findMany({
@@ -20,7 +16,7 @@ export const getCustomers = async (req: AuthRequest, res: Response) => {
             }),
             prisma.sale.groupBy({
                 by: ['customerId'],
-                where: { businessId, customerId: { not: null } },
+                where: { businessId: scope.businessId, customerId: { not: null } },
                 _count: { id: true },
                 _sum: { totalAmount: true },
             }),
@@ -32,7 +28,10 @@ export const getCustomers = async (req: AuthRequest, res: Response) => {
             const st = statsByCustomer.get(c.id);
             return { ...c, visitCount: st?.visitCount ?? 0, totalSpent: st?.totalSpent ?? 0 };
         }));
-    } catch (error) {
+    } catch (error: any) {
+        if (error instanceof BranchScopeError) {
+            return res.status(error.status).json({ error: error.message });
+        }
         console.error('Get customers error:', error);
         res.status(500).json({ error: 'Internal server error' });
     }
@@ -58,10 +57,10 @@ export const getCustomer = async (req: AuthRequest, res: Response) => {
 
 export const createCustomer = async (req: AuthRequest, res: Response) => {
     try {
-        const { name, phone, branchId } = req.body;
-        const businessId = req.body.businessId || req.user?.activeBusinessId;
+        const { name, phone } = req.body;
+        const { businessId, branchId } = await resolveWriteBranchId(req, req.body.branchId);
 
-        if (!businessId || !name) {
+        if (!name) {
             return res.status(400).json({ error: 'Missing required fields' });
         }
 
@@ -74,7 +73,10 @@ export const createCustomer = async (req: AuthRequest, res: Response) => {
             },
         });
         res.status(201).json(customer);
-    } catch (error) {
+    } catch (error: any) {
+        if (error instanceof BranchScopeError) {
+            return res.status(error.status).json({ error: error.message });
+        }
         console.error('Create customer error:', error);
         res.status(500).json({ error: 'Internal server error' });
     }
