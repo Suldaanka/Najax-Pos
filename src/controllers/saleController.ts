@@ -98,6 +98,30 @@ export class SaleController {
             else mappedPaymentMethod = 'OTHER';
 
             const isLoan = rawMethod.toLowerCase() === 'loan' || normalizedMethod === 'LOAN';
+
+            // If a financial account was explicitly chosen for a non-loan sale
+            // and the client sent generic CASH (or omitted method), derive the
+            // payment method from the account (e.g. Evc MOBILE_WALLET → EVC).
+            const requestedAccountId = typeof req.body.financialAccountId === 'string' && req.body.financialAccountId.trim()
+                ? req.body.financialAccountId.trim()
+                : null;
+            if (!isLoan && requestedAccountId && (!rawMethod || mappedPaymentMethod === 'CASH')) {
+                const chosenAcc = await prisma.financialAccount.findFirst({
+                    where: { id: requestedAccountId, businessId: activeBusinessId },
+                    select: { name: true, type: true },
+                });
+                if (chosenAcc && chosenAcc.type !== 'CASH') {
+                    const accName = chosenAcc.name.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                    if (accName.includes('EVC')) mappedPaymentMethod = 'EVC';
+                    else if (accName.includes('EDAHAB') || accName.includes('DAHAB')) mappedPaymentMethod = 'EDAHAB';
+                    else if (accName.includes('ZAAD')) mappedPaymentMethod = 'ZAAD';
+                    else if (accName.includes('SAHAL')) mappedPaymentMethod = 'SAHAL';
+                    else if (accName.includes('WAAFI')) mappedPaymentMethod = 'WAAFI';
+                    else if (accName.includes('PBWALLET')) mappedPaymentMethod = 'PBWALLET';
+                    else if (chosenAcc.type === 'BANK') mappedPaymentMethod = 'BANK_TRANSFER';
+                    else mappedPaymentMethod = 'OTHER';
+                }
+            }
             if (isLoan && !validCustomerId) {
                 return res.status(400).json({ error: 'A valid customer must be selected for Loan payments' });
             }
