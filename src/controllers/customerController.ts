@@ -1,13 +1,12 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
-import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
+import { BranchScopeError, branchWhereClause, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
 
 export const getCustomers = async (req: AuthRequest, res: Response) => {
     try {
         const scope = await resolveReadBranchScope(req, req.query.branchId);
-        const where: any = { businessId: scope.businessId };
-        if (scope.branchId) where.branchId = scope.branchId;
+        const where: any = { businessId: scope.businessId, ...branchWhereClause(scope) };
 
         const [customers, saleStats] = await Promise.all([
             prisma.customer.findMany({
