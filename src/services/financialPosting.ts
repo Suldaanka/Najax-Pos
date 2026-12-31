@@ -874,6 +874,71 @@ export async function postPurchase(
   });
 }
 
+/**
+ * Records money already owed to a supplier as an opening payable without
+ * creating a purchase or touching any financial account / wallet.
+ *
+ * Positive delta: Dr Opening Balance Equity (3990) / Cr Accounts Payable (2000).
+ * Negative delta (reduction): Dr Accounts Payable (2000) / Cr Opening Balance Equity (3990).
+ */
+export async function postSupplierOpeningBalance(
+  tx: Prisma.TransactionClient,
+  input: {
+    businessId: string;
+    supplierId: string;
+    supplierName?: string;
+    deltaAmount: Decimal;
+    currency?: string;
+    referenceKey?: string;
+    occurredAt?: Date;
+    createdById?: string | null;
+  },
+): Promise<PostingOutcome> {
+  const delta = money(input.deltaAmount);
+  if (delta.isZero()) return { status: "POSTED" };
+
+  const reference = input.referenceKey || `SUPPLIER-OPENING-${input.supplierId}`;
+  if (await alreadyPosted(tx, input.businessId, reference)) return ALREADY_POSTED;
+
+  const chart = await chartOfAccounts(tx, input.businessId);
+  const currency = String(input.currency || "USD").toUpperCase();
+  const absAmount = delta.abs();
+  const converted = await convert(tx, input.businessId, currency, absAmount);
+  const isIncrease = delta.gt(0);
+
+  return postOnce(tx, {
+    businessId: input.businessId,
+    branchId: null,
+    reference,
+    source: "OPENING",
+    description: `Supplier opening balance — ${input.supplierName || input.supplierId}`,
+    occurredAt: input.occurredAt,
+    createdById: input.createdById,
+    lines: [
+      {
+        ledgerAccountId: chart[LEDGER.OPENING_BALANCE_EQUITY],
+        direction: isIncrease ? "DEBIT" : "CREDIT",
+        amount: converted.amount,
+        currency: converted.currency,
+        baseAmount: converted.baseAmount,
+        baseCurrency: BASE_CURRENCY,
+        exchangeRate: converted.exchangeRate,
+        description: "Supplier opening balance equity offset",
+      },
+      {
+        ledgerAccountId: chart[LEDGER.ACCOUNTS_PAYABLE],
+        direction: isIncrease ? "CREDIT" : "DEBIT",
+        amount: converted.amount,
+        currency: converted.currency,
+        baseAmount: converted.baseAmount,
+        baseCurrency: BASE_CURRENCY,
+        exchangeRate: converted.exchangeRate,
+        description: `Opening balance owed to ${input.supplierName || "supplier"}`,
+      },
+    ],
+  });
+}
+
 /** Pays down a supplier payable. Settles the liability without a new expense. */
 export async function postSupplierPayment(
   tx: Prisma.TransactionClient,

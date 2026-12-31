@@ -291,6 +291,8 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
 
         const primaryImage = imageUrl || (Array.isArray(images) && images.length > 0 ? images[0] : null);
 
+        const openingQty = new Decimal(String(stockQuantity || 0));
+
         const product = await prisma.$transaction(async (tx) => {
             const newProduct = await tx.product.create({
                 data: {
@@ -306,7 +308,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
                     sellingPrice: new Decimal(String(sellingPrice)).toDecimalPlaces(6).toString(),
                     wholesalePrice: wholesalePrice || null,
                     minWholesaleQty: minWholesaleQty || 0,
-                    stockQuantity: stockQuantity || 0,
+                    stockQuantity: 0,
                     lowStockThreshold: lowStockThreshold !== undefined ? Number(lowStockThreshold) : 5,
                     barcode: barcode || null,
                     description,
@@ -321,12 +323,12 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
                 },
             });
 
-            // Initialize inventory level for the owning branch
+            // Initialize inventory level at 0 for the owning branch
             await tx.inventoryLevel.create({
                 data: {
                     productId: newProduct.id,
                     branchId,
-                    stockQuantity: stockQuantity || 0,
+                    stockQuantity: 0,
                 },
             });
 
@@ -342,6 +344,24 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
             }
 
             await syncProductUnits(tx, newProduct, units, selectedUnit?.name, barcodeCarton, kind);
+
+            // Opening stock is recorded as its own OPENING_STOCK movement:
+            // adds stock without creating a purchase or touching any wallet.
+            if (openingQty.gt(0)) {
+                await applyStockMovement(tx, {
+                    businessId,
+                    branchId,
+                    productId: newProduct.id,
+                    quantity: openingQty,
+                    selectedQuantity: req.body.openingQuantity ?? openingQty,
+                    unitMultiplier: req.body.openingUnitMultiplier ?? 1,
+                    unitName: req.body.openingUnitName ?? baseCode,
+                    quantityKind: kind,
+                    baseUnitName: baseCode,
+                    type: 'OPENING_STOCK',
+                    note: 'Opening stock',
+                });
+            }
 
             return tx.product.findUniqueOrThrow({ where: { id: newProduct.id }, include: { units: true } });
         }, { timeout: 30000, maxWait: 10000 });

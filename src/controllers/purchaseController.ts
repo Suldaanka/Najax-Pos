@@ -5,6 +5,7 @@ import { AuthRequest } from '../middlewares/authMiddleware';
 import Decimal from 'decimal.js';
 import { Prisma } from '@prisma/client';
 import { applyStockMovement } from '../services/stockMovement';
+import { buildCostChangeSummary, computeWeightedAverageCost, type CostChangeSummary } from '../services/costing';
 import { convertPurchaseLine, loadProductsForConversion, findReceivingUnit } from '../services/unitConversion';
 import { postPurchase } from '../services/financialPosting';
 import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
@@ -143,13 +144,19 @@ export class PurchaseController {
                     include: { items: true },
                 });
 
-                // 4. Apply stock movement + ledger for each product line.
+                // 4. Apply stock movement + weighted-average cost update for each product line.
+                const costChanges: CostChangeSummary[] = [];
                 for (const [index, c] of converted.entries()) {
                     if (!c.raw.productId) continue;
                     const product = productMap.get(c.raw.productId);
                     if (!product) continue;
 
                     const inventoryBranchId = effectiveBranchId || product.branchId || null;
+
+                    // Capture pre-purchase stock & cost before applying the movement.
+                    const previousQty = new Decimal(product.stockQuantity || 0);
+                    const previousCost = new Decimal(product.costPrice || 0);
+                    const receivedQty = new Decimal(c.baseQty || 0);
 
                     await applyStockMovement(tx, {
                         businessId,
@@ -164,17 +171,44 @@ export class PurchaseController {
                         unitName: c.raw.unitName ?? c.raw.unit ?? null,
                     });
 
-                    // Recalculate the cost of one base unit. Stock already on
-                    // hand keeps the cost it was bought at; the new stock is
-                    // added at the price just paid.
-                    const previousQty = new Decimal(product.stockQuantity || 0);
-                    const previousCost = new Decimal(product.costPrice || 0);
-                    const receivedQty = new Decimal(c.baseQty || 0);
-                    const newCost = previousQty.gt(0) && receivedQty.gt(0)
-                        ? previousQty.times(previousCost).plus(receivedQty.times(c.costPricePerBaseUnit)).div(previousQty.plus(receivedQty)).toDecimalPlaces(6)
-                        : new Decimal(c.costPricePerBaseUnit);
+                    // Recalculate weighted-average cost per base unit.
+                    // Never changes sellingPrice automatically.
+                    const newCost = computeWeightedAverageCost(
+                        previousQty,
+                        previousCost,
+                        receivedQty,
+                        c.costPricePerBaseUnit,
+                    );
                     await tx.product.update({ where: { id: c.raw.productId }, data: { costPrice: newCost } });
                     await tx.productUnit.updateMany({ where: { productId: c.raw.productId, isBaseUnit: true }, data: { costPrice: newCost } });
+                    for (const unit of product.units || []) {
+                        if (unit.isBaseUnit) continue;
+                        const unitCost = newCost.times(new Decimal(unit.baseUnitQty || 1)).toDecimalPlaces(6);
+                        await tx.productUnit.update({ where: { id: unit.id }, data: { costPrice: unitCost } });
+                    }
+
+                    // Keep in-memory product snapshot current in case the same
+                    // product appears on multiple lines in one purchase.
+                    product.stockQuantity = previousQty.plus(receivedQty);
+                    product.costPrice = newCost;
+
+                    const matchedUnit = (product.units || []).find((u: any) =>
+                        (c.raw.productUnitId && u.id === c.raw.productUnitId)
+                        || (c.raw.unitName && String(u.name).toLowerCase() === String(c.raw.unitName).toLowerCase())
+                    );
+                    const currentUnitSellingPrice = matchedUnit?.sellingPrice != null
+                        ? new Decimal(matchedUnit.sellingPrice)
+                        : new Decimal(product.sellingPrice || 0).times(c.unitMultiplier);
+                    const change = buildCostChangeSummary({
+                        productId: product.id,
+                        productName: product.name,
+                        unitName: c.raw.unitName ?? product.baseUnit ?? 'pcs',
+                        unitMultiplier: c.unitMultiplier,
+                        previousCostPerBase: previousCost,
+                        newCostPerBase: newCost,
+                        currentUnitSellingPrice,
+                    });
+                    if (change) costChanges.push(change);
 
                     // Optionally create a lot for expiry tracking.
                     if (inventoryBranchId) {
@@ -217,7 +251,7 @@ export class PurchaseController {
                     console.warn(`Purchase ${purchase.id} not posted: ${posting.reason}`);
                 }
 
-                return purchase;
+                return { ...purchase, costChanges };
             }, { timeout: 30000, maxWait: 10000 });
 
             return res.status(201).json(result);

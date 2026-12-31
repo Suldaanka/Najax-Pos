@@ -474,17 +474,18 @@ model Expense {
 }
 
 model Supplier {
-  id            String     @id @default(cuid())
-  businessId    String
-  name          String
-  contactPerson String?
-  email         String?
-  phone         String?
-  address       String?
-  createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @updatedAt
-  purchases     Purchase[]
-  business      Business   @relation(fields: [businessId], references: [id])
+  id             String     @id @default(cuid())
+  businessId     String
+  name           String
+  contactPerson  String?
+  email          String?
+  phone          String?
+  address        String?
+  openingBalance Decimal    @default(0)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  purchases      Purchase[]
+  business       Business   @relation(fields: [businessId], references: [id])
 
   @@index([businessId])
 }
@@ -672,6 +673,7 @@ enum StockLogType {
   RETURN
   ADJUSTMENT
   TRANSFER
+  OPENING_STOCK
 }
 
 model Branch {
