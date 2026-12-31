@@ -22,17 +22,17 @@ export const getCategories = async (req: AuthRequest, res: Response) => {
 
 export const createCategory = async (req: AuthRequest, res: Response) => {
     try {
-        const { name } = req.body;
+        const trimmedName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
         const businessId = req.body.businessId || req.user?.activeBusinessId;
 
-        if (!businessId || !name) {
+        if (!businessId || !trimmedName) {
             return res.status(400).json({ error: 'Missing required fields' });
         }
 
         const category = await prisma.category.create({
             data: {
                 businessId,
-                name,
+                name: trimmedName,
             },
         });
         res.status(201).json(category);
@@ -45,11 +45,15 @@ export const createCategory = async (req: AuthRequest, res: Response) => {
 export const updateCategory = async (req: Request, res: Response) => {
     try {
         const { id } = req.params as { id: string };
-        const { name } = req.body;
+        const trimmedName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+        if (!trimmedName) {
+            return res.status(400).json({ error: 'Category name is required' });
+        }
 
         const category = await prisma.category.update({
             where: { id },
-            data: { name },
+            data: { name: trimmedName },
         });
         res.json(category);
     } catch (error) {
