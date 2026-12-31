@@ -67,7 +67,7 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
             prisma.sale.groupBy({by:['customerId'],where:{businessId,customerId:{not:null}},_count:{id:true},_sum:{totalAmount:true}}),
             prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:legacyMainScope}),
             prisma.sale.findMany({where:salesScope,include:{items:{include:{product:{select:{id:true,name:true}}}},customer:true}}),prisma.purchase.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},supplier:true}}),prisma.refund.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
-            prisma.loan.findMany({where:scope,include:{items:true}}),prisma.stockLog.findMany({where:scope}),prisma.heldCart.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
+            prisma.loan.findMany({where:scope,include:{items:true,customer:true}}),prisma.stockLog.findMany({where:scope}),prisma.heldCart.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
             prisma.expenseCategory.findMany({where:{businessId}}),prisma.recurringExpense.findMany({where:{businessId}}),prisma.business.findUnique({where:{id:businessId}}),
             prisma.stockTransfer.findMany({where:{businessId,...(!admin&&memberBranchId?{OR:[{fromBranchId:memberBranchId},{toBranchId:memberBranchId}]}:{})},include:{items:{include:{product:{select:{id:true,name:true}}}},fromBranch:true,toBranch:true}}),
             prisma.exchangeRate.findMany({where:{businessId}}),
