@@ -113,6 +113,21 @@ export class PurchaseController {
                     };
                 });
 
+                // Resolve catalogue Unit IDs by code/name so PurchaseItem.unitId
+                // always holds the catalogue Unit.id (never ProductUnit.id).
+                const businessUnits = await tx.unit.findMany({
+                    where: { businessId },
+                    select: { id: true, code: true, name: true },
+                });
+                const findCatalogueUnitId = (code?: string | null, name?: string | null, fallback?: string | null) => {
+                    const c = String(code || '').trim().toLowerCase();
+                    const n = String(name || '').trim().toLowerCase();
+                    const hit = businessUnits.find((u) =>
+                        (c && u.code.toLowerCase() === c) || (n && u.name.toLowerCase() === n),
+                    );
+                    return hit?.id ?? fallback ?? null;
+                };
+
                 // 3. Create the purchase record with all derived fields.
                 const purchase = await tx.purchase.create({
                     data: {
@@ -126,12 +141,21 @@ export class PurchaseController {
                         items: {
                             create: items.map((_: any, i: number) => {
                                 const c = converted[i];
+                                const prod = productMap.get(c.raw.productId);
+                                const chosenUnit = (prod?.units || []).find((u: any) => u.id === c.raw.productUnitId);
+                                const resolvedUnitId = c.raw.unitId && businessUnits.some((u) => u.id === c.raw.unitId)
+                                    ? c.raw.unitId
+                                    : findCatalogueUnitId(
+                                        chosenUnit?.unitCode ?? chosenUnit?.abbreviation,
+                                        c.raw.unitName ?? c.raw.unit,
+                                        chosenUnit?.isBaseUnit ? prod?.unitId : null,
+                                    );
                                 return {
                                     productId: c.raw.productId || null,
                                     itemName: c.raw.itemName || null,
                                     quantity: new Decimal(c.raw.quantity || 0),
                                     costPrice: c.costPricePerBaseUnit,
-                                    unitId: c.raw.unitId || null,
+                                    unitId: resolvedUnitId,
                                     unitName: c.raw.unitName ?? c.raw.unit ?? null,
                                     productUnitId: c.raw.productUnitId || null,
                                     baseQty: c.baseQty,
