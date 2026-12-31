@@ -48,6 +48,12 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
         const scope=!admin&&memberBranchId
             ? {businessId,branchId:memberBranchId}
             : {businessId};
+        const memberBranchRecord=!admin&&memberBranchId
+            ? await prisma.branch.findFirst({where:{id:memberBranchId,businessId},select:{isMain:true}})
+            : null;
+        const legacyMainScope=!admin&&memberBranchId&&memberBranchRecord?.isMain
+            ? {businessId,OR:[{branchId:memberBranchId},{branchId:null}]}
+            : scope;
         const accountScope=!admin&&memberBranchId
             ? {businessId,isActive:true,OR:[{branchId:memberBranchId},{branchId:null}]}
             : {businessId};
@@ -59,7 +65,7 @@ router.get('/bootstrap',checkAuth,async(req:any,res)=>{
             prisma.product.findMany({where:scope,include:{units:true,images:true,category:true}}),prisma.unit.findMany({where:{businessId}}),prisma.category.findMany({where:{businessId}}),
             prisma.customer.findMany({where:scope}),
             prisma.sale.groupBy({by:['customerId'],where:{businessId,customerId:{not:null}},_count:{id:true},_sum:{totalAmount:true}}),
-            prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:scope}),
+            prisma.supplier.findMany({where:{businessId}}),prisma.expense.findMany({where:legacyMainScope}),
             prisma.sale.findMany({where:salesScope,include:{items:{include:{product:{select:{id:true,name:true}}}},customer:true}}),prisma.purchase.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}},supplier:true}}),prisma.refund.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
             prisma.loan.findMany({where:scope,include:{items:true}}),prisma.stockLog.findMany({where:scope}),prisma.heldCart.findMany({where:scope,include:{items:{include:{product:{select:{id:true,name:true}}}}}}),
             prisma.expenseCategory.findMany({where:{businessId}}),prisma.recurringExpense.findMany({where:{businessId}}),prisma.business.findUnique({where:{id:businessId}}),

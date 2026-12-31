@@ -6,14 +6,13 @@ import { prisma } from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 import { AuditService } from '../services/auditService';
 import { postExpense } from '../services/financialPosting';
-import { BranchScopeError, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
+import { BranchScopeError, branchWhereClause, resolveReadBranchScope, resolveWriteBranchId } from '../services/branchScope';
 import { AuditAction } from '@prisma/client';
 
 export const getExpenses = async (req: AuthRequest, res: Response) => {
     try {
         const scope = await resolveReadBranchScope(req, req.query.branchId);
-        const where: any = { businessId: scope.businessId };
-        if (scope.branchId) where.branchId = scope.branchId;
+        const where: any = { businessId: scope.businessId, ...branchWhereClause(scope) };
 
         const expenses = await prisma.expense.findMany({
             where,

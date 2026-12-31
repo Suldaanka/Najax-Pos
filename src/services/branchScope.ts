@@ -21,8 +21,23 @@ export type ReadBranchScope = {
     businessId: string;
     branchId: string | null;
     isAllBranches: boolean;
+    isMainBranch: boolean;
     isAdmin: boolean;
 };
+
+/**
+ * Builds a Prisma `where` fragment for branch-scoped records.
+ * When reading the business's Main Branch, legacy rows created with
+ * `branchId: null` are included alongside Main Branch rows so historical
+ * expenses/customers never vanish. Secondary branches stay strictly isolated.
+ */
+export function branchWhereClause(scope: ReadBranchScope): Record<string, unknown> {
+    if (!scope.branchId) return {};
+    if (scope.isMainBranch) {
+        return { OR: [{ branchId: scope.branchId }, { branchId: null }] };
+    }
+    return { branchId: scope.branchId };
+}
 
 /**
  * Resolves the read scope for branch-isolated operational data (sales,
@@ -55,10 +70,15 @@ export async function resolveReadBranchScope(
         if (requested && !isAllBranchesParam(requested) && requested !== memberBranchId) {
             throw new BranchScopeError('You can only access data for your assigned branch', 403);
         }
+        const memberBranch = await prisma.branch.findFirst({
+            where: { id: memberBranchId, businessId },
+            select: { id: true, isMain: true },
+        });
         return {
             businessId,
             branchId: memberBranchId,
             isAllBranches: false,
+            isMainBranch: Boolean(memberBranch?.isMain),
             isAdmin: false,
         };
     }
@@ -68,13 +88,14 @@ export async function resolveReadBranchScope(
             businessId,
             branchId: null,
             isAllBranches: true,
+            isMainBranch: false,
             isAdmin: true,
         };
     }
 
     const branch = await prisma.branch.findFirst({
         where: { id: requested, businessId },
-        select: { id: true },
+        select: { id: true, isMain: true },
     });
     if (!branch) {
         throw new BranchScopeError('Branch does not belong to the active business', 404);
@@ -84,6 +105,7 @@ export async function resolveReadBranchScope(
         businessId,
         branchId: branch.id,
         isAllBranches: false,
+        isMainBranch: Boolean(branch.isMain),
         isAdmin: true,
     };
 }
