@@ -587,3 +587,44 @@ test("a cash sale posts revenue once and never creates a receivable", () => {
   assert.equal(legTotal(lines, AR).toString(), "0", "a paid sale creates no receivable");
   assert.equal(legTotal(lines, REV).toString(), "100", "revenue recognised once");
 });
+
+test("multi-branch shared wallet balances reconcile exactly across sales, loan repayments, expenses, and purchases", () => {
+  // Replays Rayaan Shop's exact posting sequence across two shared wallets:
+  //   Evc (opening $100) + Main Branch sales ($2.25 + $31 + $71 + $9 + $9 + $9)
+  //   + loan collections ($25 + $6) - expense ($10) = $252.25
+  //   E-dahab (opening $500) + Main Branch sales ($9 + $6.75)
+  //   + Secondary Branch sales ($0.69 + $1.15 + $0.23 = $2.07) - purchase ($40) = $477.82
+  //   Combined wallet balance = $730.07
+  const EVC = "acc-evc";
+  const EDAHAB = "acc-edahab";
+  const allLines = [
+    ...buildSaleRevenueLines({ revenue: conv("2.25"), isCredit: false, financialAccountId: EVC, accounts: { receivable: AR, revenue: REV } }),
+    ...buildExpenseLines({ expense: conv("10"), financialAccountId: EVC, accounts: { expense: OPEX, accruedPayable: ACCRUED } }),
+    ...buildLoanPaymentLines({ payment: conv("25"), financialAccountId: EVC, accounts: { receivable: AR } }),
+    ...buildSaleRevenueLines({ revenue: conv("31"), isCredit: false, financialAccountId: EVC, accounts: { receivable: AR, revenue: REV } }),
+    ...buildLoanPaymentLines({ payment: conv("6"), financialAccountId: EVC, accounts: { receivable: AR } }),
+    ...buildSaleRevenueLines({ revenue: conv("71"), isCredit: false, financialAccountId: EVC, accounts: { receivable: AR, revenue: REV } }),
+    ...buildSaleRevenueLines({ revenue: conv("9"), isCredit: false, financialAccountId: EVC, accounts: { receivable: AR, revenue: REV } }),
+    ...buildSaleRevenueLines({ revenue: conv("9"), isCredit: false, financialAccountId: EVC, accounts: { receivable: AR, revenue: REV } }),
+    ...buildSaleRevenueLines({ revenue: conv("9"), isCredit: false, financialAccountId: EVC, accounts: { receivable: AR, revenue: REV } }),
+    // Secondary branch cash sales into shared E-dahab wallet ($2.07 total)
+    ...buildSaleRevenueLines({ revenue: conv("0.69"), isCredit: false, financialAccountId: EDAHAB, accounts: { receivable: AR, revenue: REV } }),
+    ...buildSaleRevenueLines({ revenue: conv("1.15"), isCredit: false, financialAccountId: EDAHAB, accounts: { receivable: AR, revenue: REV } }),
+    ...buildSaleRevenueLines({ revenue: conv("0.23"), isCredit: false, financialAccountId: EDAHAB, accounts: { receivable: AR, revenue: REV } }),
+    // Main branch cash sales + paid purchase on E-dahab
+    ...buildSaleRevenueLines({ revenue: conv("9"), isCredit: false, financialAccountId: EDAHAB, accounts: { receivable: AR, revenue: REV } }),
+    ...buildSaleRevenueLines({ revenue: conv("6.75"), isCredit: false, financialAccountId: EDAHAB, accounts: { receivable: AR, revenue: REV } }),
+    ...buildPurchaseLines({ inventory: conv("40"), financialAccountId: EDAHAB, accounts: { inventory: INV, payable: AP } }),
+  ];
+
+  const signedWalletDelta = (accountId: string) =>
+    allLines
+      .filter((line) => line.accountId === accountId)
+      .reduce((sum, line) => sum.plus(line.direction === "DEBIT" ? line.amount : line.amount.negated()), new Decimal(0));
+
+  const evcBalance = new Decimal("100").plus(signedWalletDelta(EVC));
+  const edahabBalance = new Decimal("500").plus(signedWalletDelta(EDAHAB));
+  assert.equal(evcBalance.toFixed(2), "252.25");
+  assert.equal(edahabBalance.toFixed(2), "477.82");
+  assert.equal(evcBalance.plus(edahabBalance).toFixed(2), "730.07");
+});
