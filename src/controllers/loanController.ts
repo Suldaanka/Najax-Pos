@@ -269,6 +269,15 @@ export class LoanController {
                     }
                 });
 
+                // Keep the originating sale's paidAmount in sync with loan
+                // collections so settled loan sales report Paid instead of Loan.
+                if (loan.saleId) {
+                    await tx.sale.update({
+                        where: { id: loan.saleId },
+                        data: { paidAmount: newPaidAmount },
+                    });
+                }
+
                 // Records which account received the cash. Settling a
                 // receivable is collection, not revenue — no income is
                 // recognised here.
